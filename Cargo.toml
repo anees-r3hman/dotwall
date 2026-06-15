@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+
+members = ["dotwall", "dotwall-common", "dotwall-ebpf", "xtask"]
+
+[profile.release]
+lto = true
+opt-level = 3

@@ -1,0 +1,20 @@
+[package]
+name = "dotwall"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "dotwall"
+path = "src/main.rs"
+
+[[bin]]
+name = "dotwall-ctl"
+path = "src/ctl.rs"
+
+[dependencies]
+anyhow = "1.0.102"
+aya = "0.13.1"
+aya-log = "0.2.1"
+clap = { version = "4.6.1", features = ["derive"] }
+dotwall-common = { version = "0.1.0", path = "../dotwall-common", features = ["aya"] }
+tokio = { version = "1.52.3", features = ["full"] }

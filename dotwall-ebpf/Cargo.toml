@@ -1,0 +1,12 @@
+[package]
+name = "dotwall-ebpf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aya-ebpf = "0.1.1"
+aya-log-ebpf = "0.1.0"
+dotwall-common = { version = "0.1.0", path = "../dotwall-common" }
+
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }

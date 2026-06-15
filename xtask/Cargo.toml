@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "cargo-xtask"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.102"
+cargo_metadata = "0.23.1"
