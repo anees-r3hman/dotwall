@@ -141,4 +141,14 @@ impl file {
         let dev = sb.s_dev()?;
         Some((dev, ino))
     }
+
+    /// Read the file open flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, etc).
+    #[inline(always)]
+    pub unsafe fn f_flags(&self) -> Option<u32> {
+        if !self.is_null() && shim_file_f_flags_exists(self.as_ptr_for_core_read()) {
+            Some(shim_file_f_flags(self.as_ptr_for_core_read()))
+        } else {
+            None
+        }
+    }
 }
