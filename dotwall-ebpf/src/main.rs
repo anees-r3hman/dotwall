@@ -12,6 +12,7 @@ use aya_ebpf::{
     maps::{HashMap, LruHashMap, RingBuf},
     programs::LsmContext,
 };
+use co_re::{file, task_struct};
 use dotwall_common::{
     DenyEvent, PathKey, TrustEntry, ACCESS_CONFIG, ACCESS_READ, EVENT_DENY_READ,
     EVENT_DENY_WRITE, MAX_COMM_LEN, MAX_PATH_LEN, O_ACCMODE, O_RDONLY, O_WRONLY,
@@ -20,6 +21,11 @@ use dotwall_common::{
 
 /// Linux EACCES error code, used to deny file access from LSM hooks.
 const EACCES: i32 = 13;
+
+extern "C" {
+    /// Returns a pointer to the current `task_struct` (BPF helper #35).
+    fn bpf_get_current_task() -> u64;
+}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -89,9 +95,21 @@ fn emit_deny_event(tgid: u32, uid: u32, path: &[u8; MAX_PATH_LEN], event_type: u
         Err(_) => [0u8; MAX_COMM_LEN],
     };
 
+    // SAFETY: bpf_get_current_task returns a raw pointer to the current
+    // task_struct.  CO-RE reads are guarded by null + field-existence checks.
+    let ppid = unsafe {
+        let task_ptr = bpf_get_current_task();
+        if task_ptr != 0 {
+            let task = task_struct::new(task_ptr as *const _);
+            task.parent_tgid().unwrap_or(0)
+        } else {
+            0
+        }
+    };
+
     let event = DenyEvent {
         pid: tgid,
-        ppid: 0,
+        ppid,
         uid,
         event_type,
         _pad: [0u8; 3],

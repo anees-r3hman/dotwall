@@ -152,3 +152,45 @@ impl file {
         }
     }
 }
+
+// --- task_struct ---
+
+pub type task_struct = CoRe<bindings::task_struct>;
+
+impl task_struct {
+    #[inline(always)]
+    pub unsafe fn pid(&self) -> Option<i32> {
+        if !self.is_null() && shim_task_struct_pid_exists(self.as_ptr_for_core_read()) {
+            Some(shim_task_struct_pid(self.as_ptr_for_core_read()))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn tgid(&self) -> Option<i32> {
+        if !self.is_null() && shim_task_struct_tgid_exists(self.as_ptr_for_core_read()) {
+            Some(shim_task_struct_tgid(self.as_ptr_for_core_read()))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn real_parent(&self) -> Option<task_struct> {
+        if !self.is_null() && shim_task_struct_real_parent_exists(self.as_ptr_for_core_read()) {
+            let ptr = shim_task_struct_real_parent(self.as_ptr_for_core_read());
+            Some(CoRe::new(ptr))
+        } else {
+            None
+        }
+    }
+
+    /// Get the TGID (userspace PID) of the parent process.
+    /// Returns None if task_struct fields are inaccessible.
+    #[inline(always)]
+    pub unsafe fn parent_tgid(&self) -> Option<u32> {
+        let parent = self.real_parent()?;
+        parent.tgid().map(|t| t as u32)
+    }
+}

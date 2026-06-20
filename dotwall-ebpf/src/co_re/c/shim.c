@@ -103,3 +103,16 @@ struct filename
 } __attribute__((preserve_access_index));
 
 SHIM(filename, name);
+
+// --- task_struct for parent PID resolution ---
+
+struct task_struct
+{
+	pid_t pid;
+	pid_t tgid;
+	struct task_struct *real_parent;
+} __attribute__((preserve_access_index));
+
+SHIM(task_struct, pid);
+SHIM(task_struct, tgid);
+SHIM(task_struct, real_parent);
