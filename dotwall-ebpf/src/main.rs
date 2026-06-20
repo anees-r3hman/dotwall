@@ -244,6 +244,92 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     0
 }
 
+/// LSM hook intercepting `file_ioctl`.
+///
+/// Prevents ioctl-based bypasses of file access controls.  Any ioctl
+/// on a protected file requires the same trust level as a read operation.
+/// Returns 0 (allow) or -EACCES (deny).
+#[lsm]
+pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
+    // SAFETY: arg(0)=file, arg(1)=cmd, arg(2)=arg, arg(3)=retval.
+    let file_ptr: *const u8 = unsafe { ctx.arg(0) };
+    let prior_ret: i32 = unsafe { ctx.arg(3) };
+    if prior_ret != 0 {
+        return prior_ret;
+    }
+    if file_ptr.is_null() {
+        return 0;
+    }
+
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let tgid = tgid_from_pid_tgid(pid_tgid);
+    let current_uid = uid_from_uid_gid(bpf_get_current_uid_gid());
+
+    // Extract inode + device from the file using CO-RE
+    let f = co_re::file::new(file_ptr as *const _);
+    let (dev, ino) = unsafe { f.file_id() }.unwrap_or((0, 0));
+    if dev == 0 && ino == 0 {
+        return 0;
+    }
+
+    // Check path_cache for classification
+    let path_key = PathKey { device: dev, inode: ino };
+    let path_type = unsafe {
+        match PATH_CACHE.get(&path_key) {
+            Some(t) => *t,
+            None => PATH_NOT_PROTECTED,
+        }
+    };
+
+    if path_type == PATH_NOT_PROTECTED {
+        return 0;
+    }
+
+    // Protected file — require trust.  Use EVENT_DENY_READ since ioctl
+    // on a protected file is an unauthorized access attempt regardless
+    // of the specific ioctl command.
+    let script_path = unsafe {
+        match PID_TO_SCRIPT.get(&tgid) {
+            Some(p) => p,
+            None => {
+                let empty = [0u8; MAX_PATH_LEN];
+                emit_deny_event(tgid, current_uid, &empty, EVENT_DENY_READ);
+                return -EACCES;
+            }
+        }
+    };
+
+    let trust_entry = unsafe {
+        match TRUST_DB.get(script_path) {
+            Some(e) => e,
+            None => {
+                emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
+                return -EACCES;
+            }
+        }
+    };
+
+    if trust_entry.uid != current_uid {
+        emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
+        return -EACCES;
+    }
+
+    // Config paths: ioctl only allowed if trust includes config access
+    // Credential paths: ioctl allowed if trust includes read access
+    let allowed = match path_type {
+        PATH_CREDENTIAL => trust_entry.access & ACCESS_READ != 0,
+        PATH_CONFIG => trust_entry.access & ACCESS_CONFIG != 0,
+        _ => false,
+    };
+
+    if !allowed {
+        emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
+        return -EACCES;
+    }
+
+    0
+}
+
 /// Tracepoint on `sched_process_exec` to track which binary each PID runs.
 ///
 /// The filename is stored in `PID_TO_SCRIPT` so the LSM hook can look up
