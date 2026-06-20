@@ -12,10 +12,10 @@ use aya_ebpf::{
     maps::{HashMap, LruHashMap, RingBuf},
     programs::LsmContext,
 };
-use co_re::file;
 use dotwall_common::{
-    DenyEvent, PathKey, TrustEntry, ACCESS_CONFIG, ACCESS_READ, EVENT_DENY_READ, MAX_COMM_LEN,
-    MAX_PATH_LEN, PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED,
+    DenyEvent, PathKey, TrustEntry, ACCESS_CONFIG, ACCESS_READ, EVENT_DENY_READ,
+    EVENT_DENY_WRITE, MAX_COMM_LEN, MAX_PATH_LEN, O_ACCMODE, O_RDONLY, O_WRONLY,
+    PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED,
 };
 
 /// Linux EACCES error code, used to deny file access from LSM hooks.
@@ -108,21 +108,6 @@ fn emit_deny_event(tgid: u32, uid: u32, path: &[u8; MAX_PATH_LEN], event_type: u
     }
 }
 
-/// Extract (device, inode) from a `struct file *` using CO-RE.
-///
-/// # Safety
-///
-/// `file_ptr` must be a valid kernel pointer to a `struct file` or NULL.
-/// The CO-RE shims use `bpf_probe_read_kernel` internally so the pointer
-/// is never dereferenced directly; a NULL or dangling pointer results in
-/// `None`.
-fn extract_file_id(file_ptr: *const u8) -> Option<(u64, u64)> {
-    let f = file::new(file_ptr as *const _);
-    // SAFETY: CoRe methods perform null + field-existence checks before
-    // calling BPF_CORE_READ, which uses bpf_probe_read_kernel internally.
-    unsafe { f.file_id() }
-}
-
 // --- eBPF Programs ---
 
 /// LSM hook intercepting `file_open`.
@@ -131,8 +116,6 @@ fn extract_file_id(file_ptr: *const u8) -> Option<(u64, u64)> {
 #[lsm]
 pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     // SAFETY: arg(0) is the `struct file *` passed by the LSM infrastructure.
-    // We check for NULL immediately; CO-RE reads are guarded by field-existence
-    // checks so even a partially-constructed file won't trigger UB.
     let file_ptr: *const u8 = unsafe { ctx.arg(0) };
     if file_ptr.is_null() {
         return 0;
@@ -142,13 +125,18 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     let tgid = tgid_from_pid_tgid(pid_tgid);
     let current_uid = uid_from_uid_gid(bpf_get_current_uid_gid());
 
-    // Step 1: Extract inode + device from the file using CO-RE
-    let (dev, ino) = match extract_file_id(file_ptr) {
-        Some(id) => id,
-        None => return 0, // Can't identify file — fail-open
-    };
+    // Step 1: Read file open flags to determine read vs write
+    let f = co_re::file::new(file_ptr as *const _);
+    let f_flags = unsafe { f.f_flags() }.unwrap_or(0);
+    let is_write = (f_flags & O_ACCMODE) != O_RDONLY;
 
-    // Step 2: Check path_cache for classification
+    // Step 2: Extract inode + device from the file using CO-RE
+    let (dev, ino) = unsafe { f.file_id() }.unwrap_or((0, 0));
+    if dev == 0 && ino == 0 {
+        return 0; // Can't identify file — fail-open
+    }
+
+    // Step 3: Check path_cache for classification
     let path_key = PathKey { device: dev, inode: ino };
     // SAFETY: PATH_CACHE.get returns a reference to map memory.  The value
     // is a plain u8 so there is no aliasing concern.
@@ -167,7 +155,31 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
         return 0;
     }
 
-    // Step 3: Get the calling process's trust entry
+    // Step 4: Determine required access for this open operation
+    //
+    // Per design doc Section 6.2:
+    //   Credential paths: read AND write require explicit registration
+    //   Config paths: write-only protected (reads always allowed)
+    let (required_access, event_type) = match path_type {
+        PATH_CREDENTIAL => {
+            if is_write {
+                (ACCESS_READ, EVENT_DENY_WRITE)
+            } else {
+                (ACCESS_READ, EVENT_DENY_READ)
+            }
+        }
+        PATH_CONFIG => {
+            if is_write {
+                (ACCESS_CONFIG, EVENT_DENY_WRITE)
+            } else {
+                // Reads on config paths are always allowed
+                return 0;
+            }
+        }
+        _ => return 0,
+    };
+
+    // Step 5: Get the calling process's trust entry
     // SAFETY: PID_TO_SCRIPT and TRUST_DB lookups return references to
     // BPF map memory; we copy the small path/entry out immediately.
     let script_path = unsafe {
@@ -176,7 +188,7 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
             None => {
                 // No script known for this PID — deny with zeroed path.
                 let empty = [0u8; MAX_PATH_LEN];
-                emit_deny_event(tgid, current_uid, &empty, EVENT_DENY_READ);
+                emit_deny_event(tgid, current_uid, &empty, event_type);
                 return -EACCES;
             }
         }
@@ -187,27 +199,21 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
             Some(e) => e,
             None => {
                 // Script path is known but not in the trust DB.
-                emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
+                emit_deny_event(tgid, current_uid, script_path, event_type);
                 return -EACCES;
             }
         }
     };
 
-    // Step 3b: Verify the current UID matches the trust entry owner.
+    // Step 5b: Verify the current UID matches the trust entry owner.
     if trust_entry.uid != current_uid {
-        emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
+        emit_deny_event(tgid, current_uid, script_path, event_type);
         return -EACCES;
     }
 
-    // Step 4: Check access based on path type
-    let allowed = match path_type {
-        PATH_CREDENTIAL => trust_entry.access & ACCESS_READ != 0,
-        PATH_CONFIG => trust_entry.access & ACCESS_CONFIG != 0,
-        _ => false,
-    };
-
-    if !allowed {
-        emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
+    // Step 6: Check access based on required permission
+    if trust_entry.access & required_access == 0 {
+        emit_deny_event(tgid, current_uid, script_path, event_type);
         return -EACCES;
     }
 

@@ -14,6 +14,12 @@ pub const PATH_CONFIG: u8 = 2;
 pub const EVENT_DENY_READ: u8 = 0;
 pub const EVENT_DENY_WRITE: u8 = 1;
 
+/// File access mode flags (from linux/fcntl.h).
+pub const O_ACCMODE: u32 = 0x0003;
+pub const O_RDONLY: u32 = 0x0000;
+pub const O_WRONLY: u32 = 0x0001;
+pub const O_RDWR: u32 = 0x0002;
+
 pub const MAX_PATH_LEN: usize = 256;
 pub const MAX_COMM_LEN: usize = 16;
 pub const HASH_LEN: usize = 32;
