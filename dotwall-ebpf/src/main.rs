@@ -281,3 +281,34 @@ pub fn trace_exit(_ctx: aya_ebpf::programs::TracePointContext) -> i32 {
     let _ = PID_TO_SCRIPT.remove(&tgid);
     0
 }
+
+/// Tracepoint on `sched_process_fork` to prevent child trust inheritance.
+///
+/// Per design doc Section 9.3, children of a registered process do not
+/// automatically inherit trust.  This tracepoint ensures the child's
+/// PID_TO_SCRIPT entry is cleared so that the LSM hook will deny access
+/// until the userspace daemon explicitly resolves and approves the
+/// parent chain.
+///
+/// Tracepoint format (after common header):
+///   offset  8: __data_loc child_comm
+///   offset 12: int child_pid
+///   offset 16: int child_tgid
+///   offset 20: int parent_pid
+///   offset 24: int parent_tgid
+#[tracepoint(name = "sched_process_fork", category = "sched")]
+pub fn trace_fork(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
+    // SAFETY: read_at reads raw tracepoint data.  child_tgid is at fixed
+    // offset 16 (8 bytes common header + 8 bytes child_comm + 4 bytes
+    // child_pid = offset 16).
+    let child_tgid: u32 = unsafe { ctx.read_at(16).unwrap_or(0) };
+
+    if child_tgid == 0 {
+        return 0;
+    }
+
+    // Clear any stale entry — the child has not exec'd yet, so it should
+    // not inherit the parent's script association.
+    let _ = PID_TO_SCRIPT.remove(&child_tgid);
+    0
+}
