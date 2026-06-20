@@ -269,3 +269,15 @@ pub fn trace_exec(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
 
     0
 }
+
+/// Tracepoint on `sched_process_exit` to clean up PID tracking.
+///
+/// When a process exits, its entry in PID_TO_SCRIPT is proactively removed
+/// to prevent stale entries from lingering until LRU eviction.  This avoids
+/// a window where a recycled PID could inherit a stale trust association.
+#[tracepoint(name = "sched_process_exit", category = "sched")]
+pub fn trace_exit(_ctx: aya_ebpf::programs::TracePointContext) -> i32 {
+    let tgid = tgid_from_pid_tgid(bpf_get_current_pid_tgid());
+    let _ = PID_TO_SCRIPT.remove(&tgid);
+    0
+}
