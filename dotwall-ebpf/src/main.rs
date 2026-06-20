@@ -115,8 +115,14 @@ fn emit_deny_event(tgid: u32, uid: u32, path: &[u8; MAX_PATH_LEN], event_type: u
 /// Returns 0 (allow) or -EACCES (deny).
 #[lsm]
 pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
-    // SAFETY: arg(0) is the `struct file *` passed by the LSM infrastructure.
+    // SAFETY: arg(0) is `struct file *`, arg(1) is the return value from any
+    // prior LSM module on this hook.  If a previous LSM already denied the
+    // open, we respect that decision and don't override it.
     let file_ptr: *const u8 = unsafe { ctx.arg(0) };
+    let prior_ret: i32 = unsafe { ctx.arg(1) };
+    if prior_ret != 0 {
+        return prior_ret;
+    }
     if file_ptr.is_null() {
         return 0;
     }
