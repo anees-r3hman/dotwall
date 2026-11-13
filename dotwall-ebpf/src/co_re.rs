@@ -13,12 +13,14 @@ pub fn inode_id(ptr: *mut bindings::inode) -> Option<PathKey> {
     if ptr.is_null() {
         return None;
     }
+
     // SAFETY: shims use bpf_probe_read_kernel; inaccessible memory is not dereferenced.
     unsafe {
         let sb = shim_inode_i_sb(ptr);
         if sb.is_null() {
             return None;
         }
+
         Some(PathKey {
             device: shim_super_block_s_dev(sb) as u64,
             inode: shim_inode_i_ino(ptr),
@@ -30,6 +32,7 @@ pub fn file_id(ptr: *mut bindings::file) -> Option<PathKey> {
     if ptr.is_null() {
         return None;
     }
+
     unsafe { inode_id(shim_file_f_inode(ptr)) }
 }
 
@@ -37,6 +40,7 @@ pub fn file_version(ptr: *mut bindings::file) -> Option<FileVersion> {
     if ptr.is_null() {
         return None;
     }
+
     unsafe {
         let inode = shim_file_f_inode(ptr);
         if inode.is_null()
@@ -45,6 +49,7 @@ pub fn file_version(ptr: *mut bindings::file) -> Option<FileVersion> {
         {
             return None;
         }
+
         Some(FileVersion {
             size: shim_inode_i_size(inode) as u64,
             mtime_sec: shim_inode_i_mtime_sec(inode),
@@ -59,6 +64,7 @@ pub fn file_dentry(ptr: *mut bindings::file) -> *mut bindings::dentry {
     if ptr.is_null() {
         return core::ptr::null_mut();
     }
+
     unsafe { shim_file_f_path(ptr).dentry }
 }
 
@@ -70,6 +76,7 @@ pub fn executable(task: *mut bindings::task_struct) -> *mut bindings::file {
     if task.is_null() {
         return core::ptr::null_mut();
     }
+
     unsafe { shim_task_executable(task) }
 }
 
@@ -77,8 +84,10 @@ pub fn start_time(task: *mut bindings::task_struct) -> u64 {
     if task.is_null() {
         return 0;
     }
+
     unsafe {
         let leader = shim_task_struct_group_leader(task);
+
         if leader.is_null() {
             0
         } else {
@@ -91,8 +100,10 @@ pub fn ppid(task: *mut bindings::task_struct) -> u32 {
     if task.is_null() {
         return 0;
     }
+
     unsafe {
         let parent = shim_task_struct_real_parent(task);
+
         if parent.is_null() {
             0
         } else {

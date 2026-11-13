@@ -33,6 +33,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = std::env::current_dir()?.join(cli.config);
     let config = Config::load(&config_path)?;
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -41,6 +42,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .try_init()
         .map_err(|error| anyhow::anyhow!("cannot initialize logging: {error}"))?;
+
     if cli.check {
         let daemon_path = std::fs::canonicalize(std::env::current_exe()?)?;
         let snapshot =
@@ -50,7 +52,9 @@ async fn main() -> Result<()> {
             config.registrations.len(),
             snapshot.paths.len()
         );
+
         return Ok(());
     }
+
     daemon::run(config_path, config, cli.ebpf, cli.socket).await
 }

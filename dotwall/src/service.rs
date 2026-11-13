@@ -18,7 +18,9 @@ fn send(socket: &OsStr, message: &str) -> Result<()> {
     } else {
         SocketAddr::from_pathname(socket)?
     };
+
     UnixDatagram::unbound()?.send_to_addr(message.as_bytes(), &address)?;
+
     Ok(())
 }
 

@@ -48,12 +48,14 @@ pub fn validate_kernel_layout() -> Result<()> {
         "filename",
         EXPECTED_EXEC_FILENAME,
     )?;
+
     validate_field(
         &tracefs,
         "sched_process_exit",
         "group_dead",
         EXPECTED_EXIT_GROUP_DEAD,
     )?;
+
     validate_field(
         &tracefs,
         "sched_process_fork",
@@ -110,6 +112,7 @@ fn parse_field_layout(format: &str, field: &str) -> Option<FieldLayout> {
 
         let mut offset = None;
         let mut size = None;
+
         for part in parts {
             if let Some(value) = part.strip_prefix("offset:") {
                 offset = value.parse().ok();

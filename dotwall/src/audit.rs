@@ -27,6 +27,7 @@ impl AuditLog {
                 Config::require_secure_file(path)?;
             }
         }
+
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -37,24 +38,30 @@ impl AuditLog {
         if !file.metadata()?.is_file() {
             bail!("audit log must be a regular file");
         }
+
         // SAFETY: valid owned descriptor; nonblocking lock prevents two daemons interleaving records.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error()).context("audit log is already in use");
         }
+
         if file.metadata()?.len() != 0 {
             file.seek(SeekFrom::End(-1))?;
+
             let mut last = [0];
             file.read_exact(&mut last)?;
             if last[0] != b'\n' {
                 file.write_all(b"\n")?;
             }
         }
+
         Ok(Self { file })
     }
 
     pub fn tail(&mut self, limit: usize) -> Result<Vec<EventRecord>> {
         let start = self.file.metadata()?.len().saturating_sub(8 << 20);
+
         self.file.seek(SeekFrom::Start(start))?;
+
         let mut bytes = Vec::new();
         Read::by_ref(&mut self.file)
             .take(8 << 20)
@@ -63,9 +70,11 @@ impl AuditLog {
         if start != 0 {
             lines.next();
         }
+
         let records: Vec<_> = lines
             .filter_map(|line| serde_json::from_slice::<EventRecord>(line).ok())
             .collect();
+
         Ok(records
             .into_iter()
             .rev()
@@ -82,7 +91,9 @@ impl AuditLog {
             line.push(b'\n');
             self.file.write_all(&line)?;
         }
+
         self.file.sync_data()?;
+
         Ok(())
     }
 }
@@ -91,6 +102,7 @@ pub struct AuditNetlink {
     fd: OwnedFd,
     sequence: u32,
 }
+
 impl AuditNetlink {
     pub fn open() -> Result<Self> {
         // SAFETY: socket owns a new descriptor, transferred immediately to OwnedFd.
@@ -101,10 +113,13 @@ impl AuditNetlink {
                 libc::NETLINK_AUDIT,
             )
         };
+
         if raw < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
         // SAFETY: zero is a valid initialized sockaddr_nl representation.
         let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         address.nl_family = libc::AF_NETLINK as u16;
@@ -118,6 +133,7 @@ impl AuditNetlink {
         {
             return Err(std::io::Error::last_os_error().into());
         }
+
         Ok(Self { fd, sequence: 0 })
     }
 
@@ -148,6 +164,7 @@ fn packet(event: &EventRecord, sequence: u32) -> Vec<u8> {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     };
+
     let payload = format!(
         "dotwall op={} uid={} pid={} path={} exe={} res={}\0",
         event.operation,
@@ -157,6 +174,7 @@ fn packet(event: &EventRecord, sequence: u32) -> Vec<u8> {
         hex(&event.script),
         if event.allowed { "success" } else { "failed" }
     );
+
     let mut packet = Vec::with_capacity(16 + payload.len());
     packet.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
     packet.extend_from_slice(&1005u16.to_ne_bytes()); // AUDIT_USER
@@ -164,6 +182,7 @@ fn packet(event: &EventRecord, sequence: u32) -> Vec<u8> {
     packet.extend_from_slice(&sequence.to_ne_bytes());
     packet.extend_from_slice(&0u32.to_ne_bytes());
     packet.extend_from_slice(payload.as_bytes());
+
     packet
 }
 

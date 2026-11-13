@@ -17,7 +17,8 @@ use dotwall_common::{
 };
 
 use crate::{
-    policy::{self, Maps, Snapshot},
+    identity::{path_key, version},
+    policy::{Maps, Snapshot},
     process, tracefs,
 };
 
@@ -36,7 +37,7 @@ pub struct BpfMaps {
     state: Array<MapData, PolicyState>,
     dropped: PerCpuArray<MapData, u64>,
     generation: u64,
-    revocations: BTreeMap<PathKey, u64>,
+    revocations: Revocations,
 }
 
 fn take_map(ebpf: &mut Ebpf, name: &str) -> Result<Map> {
@@ -46,33 +47,41 @@ fn take_map(ebpf: &mut Ebpf, name: &str) -> Result<Map> {
 
 fn clear<T: BorrowMut<MapData>, K: Pod, V: Pod>(map: &mut HashMap<T, K, V>) -> Result<()> {
     let keys: Vec<_> = map.keys().collect::<std::result::Result<_, _>>()?;
+
     for key in keys {
         map.remove(&key)?;
     }
+
     Ok(())
 }
 
 impl Kernel {
     pub fn load(path: &Path) -> Result<(Self, BpfMaps, RingBuf<MapData>)> {
         tracefs::validate_kernel_layout().context("kernel tracepoint layout validation failed")?;
+
         let bytes = fs::read(path)
             .with_context(|| format!("failed to read eBPF object {}", path.display()))?;
+
         let limit = libc::rlimit {
             rlim_cur: libc::RLIM_INFINITY,
             rlim_max: libc::RLIM_INFINITY,
         };
+
         // SAFETY: initialized rlimit and the Linux setrlimit syscall.
         if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) } != 0 {
             tracing::debug!(error = %std::io::Error::last_os_error(), "could not raise memlock limit");
         }
+
         let mut ebpf = EbpfLoader::new()
             .load(&bytes)
             .context("failed to load eBPF object (check BPF privileges and kernel BTF)")?;
+
         let logger = if ebpf.map("AYA_LOGS").is_some() {
             Some(aya_log::EbpfLogger::init(&mut ebpf)?)
         } else {
             None
         };
+
         let maps = BpfMaps {
             trust: HashMap::try_from(take_map(&mut ebpf, "trust_db")?)?,
             paths: HashMap::try_from(take_map(&mut ebpf, "path_cache")?)?,
@@ -84,9 +93,11 @@ impl Kernel {
             state: Array::try_from(take_map(&mut ebpf, "policy_state")?)?,
             dropped: PerCpuArray::try_from(take_map(&mut ebpf, "dropped_events")?)?,
             generation: 0,
-            revocations: BTreeMap::new(),
+            revocations: Revocations::default(),
         };
+
         let events = RingBuf::try_from(take_map(&mut ebpf, "deny_events")?)?;
+
         Ok((
             Self {
                 ebpf,
@@ -110,7 +121,9 @@ impl Kernel {
             program.load()?;
             program.attach("sched", event)?;
         }
+
         let btf = Btf::from_sys_fs().context("kernel BTF unavailable")?;
+
         // Install script identity hooks before file enforcement.
         for (name, hook) in [
             ("dotwall_bprm_check", "bprm_check_security"),
@@ -158,7 +171,40 @@ impl Kernel {
     }
 }
 
+/// File-wide revocation tombstones, keyed by inode rather than registration UID.
+/// Zeroed kernel epochs must survive reinstalling the same snapshot, including
+/// rollback. A fresh explicit registration/reload epoch can authorize the file.
+#[derive(Default)]
+struct Revocations {
+    epochs: BTreeMap<PathKey, u64>,
+}
+
+impl Revocations {
+    fn retain_registered(&mut self, current: &[(TrustKey, TrustEntry)], next: &Snapshot) {
+        self.epochs.retain(|id, _| {
+            current.iter().any(|(key, _)| key.file == *id)
+                || next.entries.keys().any(|key| key.file == *id)
+        });
+    }
+
+    fn record(&mut self, file: PathKey, epoch: u64) {
+        self.epochs.insert(file, epoch);
+    }
+
+    fn effective_epoch(&self, file: &PathKey, epoch: u64) -> u64 {
+        if self.epochs.get(file) == Some(&epoch) {
+            0
+        } else {
+            epoch
+        }
+    }
+}
+
 impl Maps for BpfMaps {
+    /// Gate non-root decisions before touching policy maps. The generation also
+    /// rejects in-flight decisions spanning an update; readiness is published
+    /// only after complete population. Errors after gating leave readiness off
+    /// until policy::apply restores a complete snapshot (or stays fail-closed).
     fn replace(&mut self, snapshot: &Snapshot) -> Result<()> {
         self.generation = self.generation.wrapping_add(1);
         self.state.set(
@@ -171,15 +217,14 @@ impl Maps for BpfMaps {
             0,
         )?;
         let current: Vec<_> = self.trust.iter().collect::<std::result::Result<_, _>>()?;
-        self.revocations.retain(|id, _| {
-            current.iter().any(|(key, _)| key.file == *id)
-                || snapshot.entries.keys().any(|key| key.file == *id)
-        });
+        self.revocations.retain_registered(&current, snapshot);
         for (key, entry) in current {
             if self.epochs.get(&key.file, 0).is_ok_and(|epoch| epoch == 0) {
-                self.revocations.insert(key.file, entry.epoch);
+                self.revocations.record(key.file, entry.epoch);
             }
         }
+        // Only policy maps are cleared. Process identities and loss counters
+        // survive rescans/replacements; their epochs are validated on lookup.
         clear(&mut self.trust)?;
         clear(&mut self.paths)?;
         clear(&mut self.rules)?;
@@ -190,11 +235,7 @@ impl Maps for BpfMaps {
             self.trust.insert(key, value, 0)?;
             self.epochs.insert(
                 key.file,
-                if self.revocations.get(&key.file) == Some(&value.epoch) {
-                    0
-                } else {
-                    value.epoch
-                },
+                self.revocations.effective_epoch(&key.file, value.epoch),
                 0,
             )?;
         }
@@ -240,8 +281,8 @@ impl Maps for BpfMaps {
             Err(error) => return Err(error.into()),
         };
         let metadata = fs::metadata(format!("/proc/{pid}/exe"))?;
-        if policy::path_key(&metadata) != record.executable
-            || self.interpreters.get(&record.executable, 0).ok() != Some(policy::version(&metadata))
+        if path_key(&metadata) != record.executable
+            || self.interpreters.get(&record.executable, 0).ok() != Some(version(&metadata))
             || process::start_ticks(pid)? != process::ns_to_ticks(record.start_time)?
         {
             return Ok(None);
@@ -264,5 +305,84 @@ impl Maps for BpfMaps {
 
     fn dropped_events(&self) -> Result<u64> {
         Ok(self.dropped.get(&0, 0)?.iter().copied().sum())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(epoch: u64) -> TrustEntry {
+        TrustEntry {
+            uid: 1000,
+            access: dotwall_common::ACCESS_READ,
+            path: [0; dotwall_common::MAX_PATH_LEN],
+            entry_type: dotwall_common::TYPE_SCRIPT,
+            _pad: [0; 7],
+            version: dotwall_common::FileVersion::default(),
+            hash: [0; dotwall_common::HASH_LEN],
+            epoch,
+        }
+    }
+
+    #[test]
+    fn revocations_survive_rescan_and_old_snapshot_rollback() {
+        let file = PathKey {
+            device: 1,
+            inode: 2,
+        };
+        let key = TrustKey {
+            file,
+            uid: 1000,
+            _pad: 0,
+        };
+        let old = Snapshot {
+            entries: BTreeMap::from([(key, entry(10))]),
+            ..Snapshot::default()
+        };
+        let mut revocations = Revocations::default();
+        revocations.record(file, 10);
+        revocations.retain_registered(&[(key, entry(10))], &old);
+        assert_eq!(revocations.effective_epoch(&file, 10), 0);
+        assert_eq!(revocations.effective_epoch(&file, 11), 11);
+        // Installing a new epoch does not erase the old tombstone: rollback
+        // must still refuse the formerly revoked grant.
+        revocations.retain_registered(&[(key, entry(11))], &old);
+        assert_eq!(revocations.effective_epoch(&file, 10), 0);
+    }
+
+    #[test]
+    fn revocations_are_pruned_only_when_absent_from_both_snapshots() {
+        let current_file = PathKey {
+            device: 1,
+            inode: 1,
+        };
+        let next_file = PathKey {
+            device: 1,
+            inode: 2,
+        };
+        let removed_file = PathKey {
+            device: 1,
+            inode: 3,
+        };
+        let key = |file| TrustKey {
+            file,
+            uid: 1000,
+            _pad: 0,
+        };
+        let mut revocations = Revocations::default();
+        for file in [current_file, next_file, removed_file] {
+            revocations.record(file, 10);
+        }
+        let next = Snapshot {
+            entries: BTreeMap::from([(key(next_file), entry(10))]),
+            ..Snapshot::default()
+        };
+        revocations.retain_registered(&[(key(current_file), entry(10))], &next);
+        assert_eq!(revocations.effective_epoch(&current_file, 10), 0);
+        assert_eq!(revocations.effective_epoch(&next_file, 10), 0);
+        assert_eq!(revocations.effective_epoch(&removed_file, 10), 10);
+        revocations.retain_registered(&[], &Snapshot::default());
+        assert!(revocations.epochs.is_empty());
     }
 }

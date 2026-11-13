@@ -186,6 +186,7 @@ fn build_ebpf() -> Result<()> {
         let bytes = fs::read(binary)?;
         let object =
             object::File::parse(bytes.as_slice()).context("eBPF artifact is not valid ELF")?;
+
         let unresolved: Vec<_> = object
             .symbols()
             .filter(|symbol| symbol.is_undefined())
@@ -197,12 +198,15 @@ fn build_ebpf() -> Result<()> {
                 "eBPF artifact contains unlinked functions {unresolved:?}; C shims must be linked as bitcode"
             ));
         }
+
         let dst = out_dir.join(format!("{name}.bpf.o"));
         fs::copy(binary, &dst).with_context(|| format!("failed to copy {binary:?} to {dst:?}"))?;
+
         println!("  {name} -> {}", dst.display());
     }
 
     println!("eBPF build complete. Artifacts in {}", out_dir.display());
+
     Ok(())
 }
 

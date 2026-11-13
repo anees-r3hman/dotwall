@@ -8,3 +8,8 @@ pub mod process;
 pub mod protocol;
 pub mod service;
 pub mod tracefs;
+
+mod encoding;
+mod identity;
+mod paths;
+mod registration;

@@ -157,12 +157,15 @@ pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(stream: &mut W, message: 
         version: PROTOCOL_VERSION,
         message,
     })?;
+
     if payload.len() > MAX_MESSAGE_SIZE {
         bail!("message exceeds {MAX_MESSAGE_SIZE} bytes");
     }
+
     stream.write_u32(payload.len() as u32).await?;
     stream.write_all(&payload).await?;
     stream.flush().await?;
+
     Ok(())
 }
 
@@ -171,18 +174,22 @@ pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(stream: &mut R) 
         .read_u32()
         .await
         .context("failed to read message length")? as usize;
+
     if length == 0 || length > MAX_MESSAGE_SIZE {
         bail!("invalid message length: {length}");
     }
+
     let mut payload = vec![0; length];
     stream
         .read_exact(&mut payload)
         .await
         .context("incomplete message")?;
+
     let envelope: Envelope<T> = serde_json::from_slice(&payload).context("invalid message")?;
     if envelope.version != PROTOCOL_VERSION {
         bail!("unsupported protocol version {}", envelope.version);
     }
+
     Ok(envelope.message)
 }
 

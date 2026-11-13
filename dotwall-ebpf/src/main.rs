@@ -99,6 +99,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 fn uid() -> u32 {
     bpf_get_current_uid_gid() as u32
 }
+
 #[inline(always)]
 fn pid() -> u32 {
     (bpf_get_current_pid_tgid() >> 32) as u32
@@ -122,20 +123,25 @@ fn stronger(old: u8, new: u8) -> u8 {
 fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8 {
     scratch.target = [0; MAX_PATH_LEN];
     scratch.flags = 0;
+
     let initial = if dentry.is_null() {
         None
     } else {
         unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
     };
+
     let mut kind = initial
         .and_then(|id| unsafe { PATH_CACHE.get(&id).copied() })
         .unwrap_or(PATH_NOT_PROTECTED);
+
     let mut finished = false;
     let mut ancestor_write = false;
+
     for depth in 0..MAX_ANCESTRY {
         if dentry.is_null() {
             return PATH_ERROR;
         }
+
         let node = &mut scratch.nodes[depth];
         node.id = unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }.unwrap_or_default();
         node.name = [0; MAX_PATH_LEN];
@@ -143,32 +149,40 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
         if length >= MAX_PATH_LEN {
             return PATH_ERROR;
         }
+
         let name = unsafe { shim_dentry_name(dentry) };
         if name.is_null()
             || unsafe { bpf_probe_read_kernel_str_bytes(name, &mut node.name) }.is_err()
         {
             return PATH_ERROR;
         }
+
         if let Some(anchor) = unsafe { PATH_ANCHORS.get(&node.id) } {
             scratch.query.anchor = node.id;
             scratch.query.path = [0; MAX_PATH_LEN];
             let mut used = 0;
+
             for step in 0..MAX_ANCESTRY {
                 if step >= depth {
                     break;
                 }
+
                 let index = depth - step - 1;
                 if index >= MAX_ANCESTRY {
                     return PATH_ERROR;
                 }
+
                 if step > 0 {
                     if used >= MAX_PATH_LEN - 1 {
                         break;
                     }
+
                     scratch.query.path[used] = b'/';
                     used += 1;
                 }
+
                 let remaining = MAX_PATH_LEN - used;
+
                 let copied = unsafe {
                     aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
                         scratch.query.path.as_mut_ptr().add(used).cast(),
@@ -179,20 +193,26 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
                 if copied <= 0 {
                     return PATH_ERROR;
                 }
+
                 if copied as usize >= remaining {
                     break;
                 }
+
                 used += copied as usize - 1;
+
                 if let Some(class) = unsafe { PATH_RULES.get(&scratch.query) } {
                     if writing && step + 1 == depth && class & RULE_ANCESTOR != 0 {
                         ancestor_write = true;
                     }
+
                     kind = stronger(kind, class & 3);
                 }
             }
+
             // The anchor's canonical prefix also gives audit records a pathname
             // on mounted filesystems. Enforcement itself remains inode-relative.
             scratch.target = [0; MAX_PATH_LEN];
+
             let copied = unsafe {
                 aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
                     scratch.target.as_mut_ptr().cast(),
@@ -203,26 +223,32 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
             if copied <= 0 {
                 return PATH_ERROR;
             }
+
             let mut pos = (copied as usize - 1).min(MAX_PATH_LEN - 1);
             if pos > 0 && scratch.target[pos - 1] == b'/' {
                 pos -= 1;
             }
+
             for step in 0..MAX_ANCESTRY {
                 if step >= depth {
                     break;
                 }
+
                 let index = depth - step - 1;
                 if index >= MAX_ANCESTRY {
                     return PATH_ERROR;
                 }
+
                 if pos < MAX_PATH_LEN - 1 {
                     scratch.target[pos] = b'/';
                     pos += 1;
                 }
+
                 if pos >= MAX_PATH_LEN - 1 {
                     scratch.flags |= EVENT_PATH_TRUNCATED;
                     break;
                 }
+
                 let remaining = MAX_PATH_LEN - pos;
                 let copied = unsafe {
                     aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
@@ -235,23 +261,29 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
                     scratch.flags |= EVENT_PATH_TRUNCATED;
                     break;
                 }
+
                 if copied as usize >= remaining {
                     scratch.flags |= EVENT_PATH_TRUNCATED;
                     break;
                 }
+
                 pos += copied as usize - 1;
             }
         }
+
         let parent = unsafe { shim_dentry_d_parent(dentry) };
         if parent == dentry {
             finished = true;
             break;
         }
+
         dentry = parent;
     }
+
     if !finished {
         return PATH_ERROR;
     }
+
     if kind != PATH_NOT_PROTECTED {
         if let Some(id) = initial {
             if PATH_CACHE.insert(&id, &kind, 0).is_err() {
@@ -259,9 +291,11 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
             }
         }
     }
+
     if scratch.target[0] == 0 && kind != PATH_NOT_PROTECTED {
         scratch.flags |= EVENT_PATH_TRUNCATED;
     }
+
     if ancestor_write {
         PATH_CREDENTIAL
     } else {
@@ -287,27 +321,34 @@ fn permitted(required: u32) -> bool {
     let Some(id) = file_id(executable) else {
         return false;
     };
+
     let Some(version) = file_version(executable) else {
         return false;
     };
+
     if let Some(expected) = unsafe { INTERPRETERS.get(&id) } {
         if version != *expected {
             return false;
         }
+
         let Some(process) = (unsafe { PID_TO_SCRIPT.get(&pid()) }) else {
             return false;
         };
+
         if process.executable != id || process.start_time != co_re::start_time(task) {
             return false;
         }
+
         let key = TrustKey {
             file: process.script,
             uid: uid(),
             _pad: 0,
         };
+
         let Some(entry) = (unsafe { TRUST_DB.get(&key) }) else {
             return false;
         };
+
         let epoch = unsafe { FILE_EPOCHS.get(&key.file) }.copied().unwrap_or(0);
         entry.entry_type == TYPE_SCRIPT
             && entry.version == process.version
@@ -321,9 +362,11 @@ fn permitted(required: u32) -> bool {
             uid: uid(),
             _pad: 0,
         };
+
         let Some(entry) = (unsafe { TRUST_DB.get(&key) }) else {
             return false;
         };
+
         entry.entry_type == TYPE_BINARY
             && entry.version == version
             && unsafe { FILE_EPOCHS.get(&key.file) }.copied() == Some(entry.epoch)
@@ -336,18 +379,22 @@ fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
     if let Some(mut record) = EVENTS.reserve::<DenyEvent>(0) {
         let task = co_re::current_task();
         let event = record.as_mut_ptr();
+
         // SAFETY: reserved ring memory is exclusive until submit; every byte is initialized.
         unsafe {
             (*event).pid = pid();
             (*event).ppid = co_re::ppid(task);
             (*event).uid = uid();
+
             let writing = mask & (MAY_WRITE | MAY_APPEND) != 0;
+
             (*event).event_type = match (allowed, writing) {
                 (false, false) => EVENT_DENY_READ,
                 (false, true) => EVENT_DENY_WRITE,
                 (true, false) => EVENT_ALLOW_READ,
                 (true, true) => EVENT_ALLOW_WRITE,
             };
+
             (*event).flags = scratch.flags;
             (*event).hook = hook;
             (*event)._pad = 0;
@@ -356,6 +403,7 @@ fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
             (*event).path = scratch.target;
             (*event).script = [0; MAX_PATH_LEN];
             (*event).file = id;
+
             let exe = co_re::executable(task);
             if let Some(exe_id) = file_id(exe) {
                 if INTERPRETERS.get(&exe_id).is_some() {
@@ -375,6 +423,7 @@ fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
                 }
             }
         }
+
         record.submit(0);
     } else if let Some(count) = DROPPED.get_ptr_mut(0) {
         unsafe {
@@ -386,9 +435,11 @@ fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
 #[inline(never)]
 fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: bool) -> i32 {
     let writing = mask & (MAY_WRITE | MAY_APPEND) != 0;
+
     // Metadata setters invalidate in their successful post hooks, rather than
     // letting failed chmod/xattr attempts revoke an unrelated trusted binary.
     let revocable = hook < 13 || hook == 18 || hook == 19;
+
     if uid() == 0 {
         if writing && revocable {
             revoke(if dentry.is_null() {
@@ -397,29 +448,36 @@ fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: 
                 unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
             });
         }
+
         return 0;
     }
+
     let Some(state) = POLICY.get(0) else {
         return EACCES;
     };
+
     if state.ready == 0 {
         return EACCES;
     }
+
     let generation = state.generation;
     let log_access = state.flags & POLICY_LOG_ACCESS != 0;
     let Some(scratch) = SCRATCH.get_ptr_mut(0) else {
         return EACCES;
     };
+
     let scratch = unsafe { &mut *scratch };
     let kind = classify(dentry, scratch, mask & (MAY_WRITE | MAY_APPEND) != 0);
     let required = required_access(kind, mask);
     let mut allowed = kind != PATH_ERROR && (required == 0 || permitted(required));
+
     if POLICY
         .get(0)
         .is_none_or(|state| state.ready == 0 || state.generation != generation)
     {
         allowed = false;
     }
+
     if allowed && writing && revocable {
         revoke(if dentry.is_null() {
             None
@@ -427,6 +485,7 @@ fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: 
             unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
         });
     }
+
     if kind != PATH_NOT_PROTECTED && (!allowed || log_access) {
         // bpf_d_path is allowed for file_open/ioctl/receive/mmap LSM hooks only.
         if pathname && !file.is_null() {
@@ -437,10 +496,12 @@ fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: 
                     MAX_PATH_LEN as u32,
                 )
             };
+
             if length < 0 {
                 scratch.flags |= EVENT_PATH_TRUNCATED;
             }
         }
+
         let id = file_id(file)
             .or_else(|| {
                 if dentry.is_null() {
@@ -450,8 +511,10 @@ fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: 
                 }
             })
             .unwrap_or_default();
+
         report(scratch, id, mask, hook, allowed);
     }
+
     if allowed { 0 } else { EACCES }
 }
 
@@ -460,6 +523,7 @@ fn open_mask(file: *mut file) -> u32 {
     if file.is_null() {
         return MAY_READ;
     }
+
     let flags = unsafe { shim_file_f_flags(file) };
     match flags & O_ACCMODE {
         O_WRONLY => MAY_WRITE,
@@ -474,47 +538,57 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     if prior != 0 {
         return prior;
     }
+
     let file = argument::<file>(&ctx, 0);
     enforce(file_dentry(file), file, open_mask(file), 0, true)
 }
+
 #[lsm]
 pub fn dotwall_file_permission(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(2) };
     if prior != 0 {
         return prior;
     }
+
     let file = argument::<file>(&ctx, 0);
     let mask: u32 = unsafe { ctx.arg(1) };
     enforce(file_dentry(file), file, mask, 1, false)
 }
+
 #[lsm]
 pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(3) };
     if prior != 0 {
         return prior;
     }
+
     let file = argument::<file>(&ctx, 0);
     enforce(file_dentry(file), file, MAY_WRITE, 2, true)
 }
+
 #[lsm]
 pub fn dotwall_file_receive(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(1) };
     if prior != 0 {
         return prior;
     }
+
     let file = argument::<file>(&ctx, 0);
     enforce(file_dentry(file), file, open_mask(file), 3, true)
 }
+
 #[lsm]
 pub fn dotwall_mmap_file(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(4) };
     if prior != 0 {
         return prior;
     }
+
     let file = argument::<file>(&ctx, 0);
     if file.is_null() {
         return 0;
     }
+
     let prot: u64 = unsafe { ctx.arg(2) };
     let flags: u64 = unsafe { ctx.arg(3) };
     let mask = MAY_READ
@@ -523,22 +597,27 @@ pub fn dotwall_mmap_file(ctx: LsmContext) -> i32 {
         } else {
             0
         };
+
     enforce(file_dentry(file), file, mask, 4, true)
 }
+
 #[lsm]
 pub fn dotwall_file_mprotect(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(3) };
     if prior != 0 {
         return prior;
     }
+
     let vma = argument::<vm_area_struct>(&ctx, 0);
     if vma.is_null() {
         return 0;
     }
+
     let file = unsafe { shim_vm_area_struct_vm_file(vma) };
     if file.is_null() {
         return 0;
     }
+
     let prot: u64 = unsafe { ctx.arg(2) };
     let flags = unsafe { shim_vm_area_struct_vm_flags(vma) };
     let mask = MAY_READ
@@ -547,14 +626,17 @@ pub fn dotwall_file_mprotect(ctx: LsmContext) -> i32 {
         } else {
             0
         };
+
     enforce(file_dentry(file), file, mask, 5, false)
 }
+
 #[lsm]
 pub fn dotwall_file_truncate(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(1) };
     if prior != 0 {
         return prior;
     }
+
     let file = argument::<file>(&ctx, 0);
     enforce(file_dentry(file), file, MAY_WRITE, 6, false)
 }
@@ -567,6 +649,7 @@ macro_rules! mutation {
             if prior != 0 {
                 return prior;
             }
+
             enforce(
                 argument::<dentry>(&ctx, $argument),
                 core::ptr::null_mut(),
@@ -577,6 +660,7 @@ macro_rules! mutation {
         }
     };
 }
+
 mutation!(dotwall_inode_create, 1, 3, 7);
 mutation!(dotwall_inode_mkdir, 1, 3, 8);
 mutation!(dotwall_inode_unlink, 1, 2, 9);
@@ -601,6 +685,7 @@ macro_rules! post_mutation {
         }
     };
 }
+
 post_mutation!(dotwall_inode_post_setattr, 1);
 post_mutation!(dotwall_inode_post_setxattr, 0);
 post_mutation!(dotwall_inode_post_removexattr, 0);
@@ -624,6 +709,7 @@ pub fn dotwall_inode_link(ctx: LsmContext) -> i32 {
     if prior != 0 {
         return prior;
     }
+
     let ret = enforce(
         argument::<dentry>(&ctx, 0),
         core::ptr::null_mut(),
@@ -631,9 +717,11 @@ pub fn dotwall_inode_link(ctx: LsmContext) -> i32 {
         18,
         false,
     );
+
     if ret != 0 {
         return ret;
     }
+
     enforce(
         argument::<dentry>(&ctx, 2),
         core::ptr::null_mut(),
@@ -642,12 +730,14 @@ pub fn dotwall_inode_link(ctx: LsmContext) -> i32 {
         false,
     )
 }
+
 #[lsm]
 pub fn dotwall_inode_rename(ctx: LsmContext) -> i32 {
     let prior: i32 = unsafe { ctx.arg(4) };
     if prior != 0 {
         return prior;
     }
+
     let ret = enforce(
         argument::<dentry>(&ctx, 1),
         core::ptr::null_mut(),
@@ -658,6 +748,7 @@ pub fn dotwall_inode_rename(ctx: LsmContext) -> i32 {
     if ret != 0 {
         return ret;
     }
+
     enforce(
         argument::<dentry>(&ctx, 3),
         core::ptr::null_mut(),
@@ -674,15 +765,18 @@ fn save_pending(task_key: u64, id: PathKey, entry: &TrustEntry) -> i32 {
     if PENDING_EXEC.insert(&task_key, &EMPTY_PROCESS, 0).is_err() {
         return EACCES;
     }
+
     let Some(pending) = PENDING_EXEC.get_ptr_mut(&task_key) else {
         return EACCES;
     };
+
     unsafe {
         (*pending).script = id;
         (*pending).version = entry.version;
         (*pending).epoch = entry.epoch;
         (*pending).path = entry.path;
     }
+
     0
 }
 
@@ -692,40 +786,49 @@ pub fn dotwall_bprm_check(ctx: LsmContext) -> i32 {
     if prior != 0 {
         return prior;
     }
+
     let bprm = argument::<linux_binprm>(&ctx, 0);
     if bprm.is_null() {
         return EACCES;
     }
+
     let task = co_re::current_task();
     let task_key = task as u64;
     let first = unsafe { shim_linux_binprm_filename(bprm) == shim_linux_binprm_interp(bprm) };
     if first {
         let _ = PENDING_EXEC.remove(&task_key);
     }
+
     let file = unsafe { shim_linux_binprm_file(bprm) };
     let Some(id) = file_id(file) else {
         return 0;
     };
+
     let key = TrustKey {
         file: id,
         uid: uid(),
         _pad: 0,
     };
+
     let Some(entry) = (unsafe { TRUST_DB.get(&key) }) else {
         return 0;
     };
+
     if file_version(file) != Some(entry.version) {
         return EACCES;
     }
+
     if unsafe { FILE_EPOCHS.get(&id) }.copied() != Some(entry.epoch) {
         return EACCES;
     }
+
     let mut has_hash = false;
     for byte in entry.hash {
         if byte != 0 {
             has_hash = true;
         }
     }
+
     if has_hash {
         let expected = entry.hash;
         let mut digest = [0; HASH_LEN];
@@ -733,12 +836,14 @@ pub fn dotwall_bprm_check(ctx: LsmContext) -> i32 {
             return EACCES;
         }
     }
+
     if first
         && entry.entry_type == TYPE_SCRIPT
         && unsafe { shim_bprm_magic(bprm) } == u16::from_ne_bytes(*b"#!")
     {
         return save_pending(task_key, id, entry);
     }
+
     0
 }
 
@@ -757,6 +862,7 @@ pub fn dotwall_bprm_committed(ctx: LsmContext) -> i32 {
             let _ = PID_TO_SCRIPT.insert(&pid(), &process, 0);
         }
     }
+
     let _ = PENDING_EXEC.remove(&key);
     0
 }
@@ -765,6 +871,7 @@ pub fn dotwall_bprm_committed(ctx: LsmContext) -> i32 {
 pub fn trace_exec(_: TracePointContext) -> i32 {
     0
 }
+
 #[tracepoint(name = "sched_process_exit", category = "sched")]
 pub fn trace_exit(ctx: TracePointContext) -> i32 {
     if unsafe { ctx.read_at::<u8>(EXIT_GROUP_DEAD_OFFSET) }.unwrap_or(0) != 0 {
@@ -773,6 +880,7 @@ pub fn trace_exit(ctx: TracePointContext) -> i32 {
     let _ = PENDING_EXEC.remove(&(co_re::current_task() as u64));
     0
 }
+
 #[tracepoint(name = "sched_process_fork", category = "sched")]
 pub fn trace_fork(ctx: TracePointContext) -> i32 {
     let child = unsafe { ctx.read_at::<u32>(FORK_CHILD_PID_OFFSET) }.unwrap_or(0);

@@ -33,6 +33,7 @@ pub const MAY_APPEND: u32 = 8;
 /// Shared permission semantics, exercised in userspace tests as well as BPF.
 pub const fn required_access(kind: u8, mask: u32) -> u32 {
     let writing = mask & (MAY_WRITE | MAY_APPEND) != 0;
+
     match kind {
         PATH_CREDENTIAL if writing => ACCESS_BOTH,
         PATH_CREDENTIAL => ACCESS_READ,

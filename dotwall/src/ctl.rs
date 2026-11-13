@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -179,62 +183,75 @@ fn display(response: &Response) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let (follow, mut notify) = match &cli.command {
+
+    let (follow, notify) = match &cli.command {
         Command::Log { follow, notify, .. } => (*follow, *notify),
         _ => (false, false),
     };
+
     let request = cli.command.request()?;
     let response = exchange(&cli.socket, cli.timeout, &request).await?;
+
     output(&response, cli.json)?;
-    if !follow {
-        return Ok(());
+
+    if follow {
+        follow_events(
+            &cli.socket,
+            cli.timeout,
+            &request,
+            response,
+            cli.json,
+            notify,
+        )
+        .await?;
     }
+
+    Ok(())
+}
+
+async fn follow_events(
+    socket: &Path,
+    timeout: u64,
+    request: &Request,
+    response: Response,
+    json: bool,
+    mut notify: bool,
+) -> Result<()> {
+    // Print initial history in main, but do not notify about replayed denials.
     let mut seen = match response {
         Response::Events(records) => records.iter().map(event_key).collect::<BTreeSet<_>>(),
         _ => bail!("unexpected response to log command"),
     };
+
     let mut interval = tokio::time::interval(Duration::from_secs(1));
+
     interval.tick().await;
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = interval.tick() => (),
         }
-        let Response::Events(records) = exchange(&cli.socket, cli.timeout, &request).await? else {
+        let Response::Events(records) = exchange(socket, timeout, request).await? else {
             bail!("unexpected response to log command");
         };
-        let next_seen: BTreeSet<_> = records.iter().map(event_key).collect();
-        let fresh: Vec<_> = records
-            .into_iter()
-            .filter(|record| !seen.contains(&event_key(record)))
-            .collect();
-        seen = next_seen;
+        let fresh = fresh_events(records, &mut seen);
         if fresh.is_empty() {
             continue;
         }
-        if notify {
-            for record in fresh.iter().filter(|record| !record.allowed) {
-                let result = tokio::process::Command::new("notify-send")
-                    .args(["--app-name=dotwall", "dotwall denied file access"])
-                    .arg(format!(
-                        "uid={} pid={} {} {:?}",
-                        record.uid, record.pid, record.operation, record.path
-                    ))
-                    .status()
-                    .await;
-                if !result.is_ok_and(|status| status.success()) {
-                    eprintln!("desktop notifications unavailable; continuing event stream");
-                    notify = false;
-                    break;
-                }
-            }
-        }
-        output(&Response::Events(fresh), cli.json)?;
+        notify_denials(&fresh, &mut notify).await;
+        output(&Response::Events(fresh), json)?;
     }
+
     Ok(())
 }
 
-fn event_key(record: &protocol::EventRecord) -> (String, u64, u32, String, bool, PathBuf) {
+type EventKey = (String, u64, u32, String, bool, PathBuf);
+
+// Kernel timestamps are boot-relative. Include the boot ID to distinguish
+// persisted history across boots, but not userspace receipt time or enrichment,
+// which are not the identity of an event replayed by repeated history polls.
+fn event_key(record: &protocol::EventRecord) -> EventKey {
     (
         record.boot_id.clone(),
         record.timestamp_ns,
@@ -245,7 +262,46 @@ fn event_key(record: &protocol::EventRecord) -> (String, u64, u32, String, bool,
     )
 }
 
-async fn exchange(socket: &std::path::Path, timeout: u64, request: &Request) -> Result<Response> {
+fn fresh_events(
+    records: Vec<protocol::EventRecord>,
+    seen: &mut BTreeSet<EventKey>,
+) -> Vec<protocol::EventRecord> {
+    let next_seen = records.iter().map(event_key).collect();
+    let fresh = records
+        .into_iter()
+        .filter(|record| !seen.contains(&event_key(record)))
+        .collect();
+
+    // Retain only the latest history window, not an ever-growing event set.
+    *seen = next_seen;
+
+    fresh
+}
+
+async fn notify_denials(records: &[protocol::EventRecord], enabled: &mut bool) {
+    if !*enabled {
+        return;
+    }
+
+    for record in records.iter().filter(|record| !record.allowed) {
+        let result = tokio::process::Command::new("notify-send")
+            .args(["--app-name=dotwall", "dotwall denied file access"])
+            .arg(format!(
+                "uid={} pid={} {} {:?}",
+                record.uid, record.pid, record.operation, record.path
+            ))
+            .status()
+            .await;
+
+        if !result.is_ok_and(|status| status.success()) {
+            eprintln!("desktop notifications unavailable; continuing event stream");
+            *enabled = false;
+            break;
+        }
+    }
+}
+
+async fn exchange(socket: &Path, timeout: u64, request: &Request) -> Result<Response> {
     tokio::time::timeout(Duration::from_secs(timeout), async {
         let mut stream = UnixStream::connect(socket).await.with_context(|| {
             format!(
@@ -253,6 +309,7 @@ async fn exchange(socket: &std::path::Path, timeout: u64, request: &Request) -> 
                 socket.display()
             )
         })?;
+
         protocol::send(&mut stream, request).await?;
         protocol::receive(&mut stream).await
     })
@@ -264,12 +321,15 @@ fn output(response: &Response, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(response)?);
     }
+
     if let Response::Error { message } = response {
         bail!("{message}");
     }
+
     if !json {
         display(response);
     }
+
     Ok(())
 }
 

@@ -12,7 +12,10 @@ use dotwall_common::{
     EVENT_PATH_TRUNCATED,
 };
 
-use crate::{process, protocol::EventRecord};
+use crate::{
+    encoding::{decode_path, decode_string},
+    protocol::EventRecord,
+};
 
 pub fn decode(bytes: &[u8]) -> Result<EventRecord> {
     if bytes.len() != size_of::<DenyEvent>() {
@@ -22,6 +25,7 @@ pub fn decode(bytes: &[u8]) -> Result<EventRecord> {
             size_of::<DenyEvent>()
         );
     }
+
     // SAFETY: exact size checked above; DenyEvent contains only integer fields
     // and arrays, and read_unaligned does not assume ring-buffer alignment.
     let event = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<DenyEvent>()) };
@@ -31,14 +35,15 @@ pub fn decode(bytes: &[u8]) -> Result<EventRecord> {
         other => bail!("unknown deny event type {other}"),
     }
     .to_string();
+
     Ok(EventRecord {
         pid: event.pid,
         ppid: event.ppid,
         uid: event.uid,
         operation,
-        comm: process::decode_string(&event.comm),
-        path: process::decode_path(&event.path),
-        script: process::decode_path(&event.script),
+        comm: decode_string(&event.comm),
+        path: decode_path(&event.path),
+        script: decode_path(&event.script),
         allowed: event.event_type == EVENT_ALLOW_READ || event.event_type == EVENT_ALLOW_WRITE,
         path_truncated: event.flags & EVENT_PATH_TRUNCATED != 0,
         hook: hook_name(event.hook).to_string(),
@@ -122,9 +127,11 @@ impl History {
             path = ?record.path, executable = ?record.script, hook = %record.hook,
             ancestor = ?record.ancestor, timestamp_ns = record.timestamp_ns, "DENY");
         }
+
         if self.records.len() == self.limit {
             self.records.pop_front();
         }
+
         if self.limit != 0 {
             self.records.push_back(record);
         }
@@ -152,7 +159,9 @@ impl History {
             .take(last.min(self.limit))
             .cloned()
             .collect();
+
         records.reverse();
+
         records
     }
 }
