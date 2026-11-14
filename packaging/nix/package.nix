@@ -19,6 +19,7 @@ let
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
+      ../../LICENSE
       ../../Cargo.toml
       ../../Cargo.lock
       ../../.cargo
@@ -102,6 +103,7 @@ craneLib.mkCargoDerivation {
     install -Dm644 target/ebpf/dotwall-ebpf.bpf.o "$out/lib/dotwall/dotwall-ebpf.bpf.o"
     install -Dm644 config.example.yaml "$out/share/dotwall/config.example.yaml"
     install -Dm644 packaging/dotwall.logrotate "$out/share/dotwall/dotwall.logrotate"
+    install -Dm644 LICENSE "$out/share/licenses/dotwall/LICENSE"
     install -d "$out/lib/systemd/system"
     substitute packaging/dotwall.service "$out/lib/systemd/system/dotwall.service" \
       --replace-fail /usr/bin/ "$out/bin/" \
@@ -113,6 +115,7 @@ craneLib.mkCargoDerivation {
   dontStrip = true;
   meta = {
     description = "eBPF LSM credential protection daemon and control client";
+    license = lib.licenses.mit;
     mainProgram = "dotwall";
     platforms = [
       "x86_64-linux"

@@ -1,0 +1,336 @@
+# dotwall
+
+dotwall is a Linux credential-protection daemon built on eBPF LSM hooks. It
+prevents untrusted programs — including downloaded binaries, build scripts, and
+malicious dependencies — from reading SSH/GPG keys and cloud credentials, or
+from modifying user configuration files.
+
+Instead of relying on file permissions or a mandatory access-control framework,
+dotwall registers trusted executables by inode and UID and enforces a
+trust-based policy at the kernel level. Protected paths are resolved into
+inode-anchored VFS prefix rules, so new files, hardlinks, inherited file
+descriptors, `mmap`, and rename/link operations are covered without changing the
+files' Unix permissions.
+
+The repository contains:
+
+| Component | Purpose |
+|-----------|---------|
+| `dotwall` | Userspace daemon and policy engine |
+| `dotwall-ctl` | Control client for registrations, status, reloads, and audit events |
+| `dotwall-ebpf` | eBPF programs attached to Linux LSM hooks |
+| `dotwall-common` | Shared types and constants for userspace and eBPF |
+
+dotwall is licensed under the [MIT License](LICENSE).
+
+## Requirements
+
+- Linux 6.16 or newer.
+- A kernel with:
+  - `CONFIG_BPF_LSM=y`,
+  - `CONFIG_DEBUG_INFO_BTF=y`,
+  - tracefs available under `/sys/kernel/tracing`.
+- `bpf` present in the active LSM list. Check with:
+
+  ```sh
+  cat /sys/kernel/security/lsm
+  ```
+
+  The output must include `bpf`. If it does not, add it to the kernel `lsm=`
+  parameter without removing the existing LSMs, then reboot. On NixOS this can
+  be done with:
+
+  ```nix
+  security.lsm = lib.mkAfter [ "bpf" ];
+  ```
+
+- Root privileges to run the daemon and to register or remove policy entries.
+- For building from source: Rust nightly with the `rust-src` component,
+  `bpf-linker`, Clang/libclang, and libbpf headers. The Nix flake supplies all of
+  these automatically.
+
+dotwall supplements, but does not replace, mandatory access control or a
+sandbox. See [docs/userspace.md](docs/userspace.md) for the enforcement
+boundaries and known limitations.
+
+## Installation
+
+### Nix flake
+
+The recommended installation is through the flake. It builds the daemon, the
+control client, and the matching eBPF object with a pinned nightly toolchain and
+locked dependencies:
+
+```sh
+nix build .#dotwall
+./result/bin/dotwall --help
+./result/bin/dotwall-ctl --help
+```
+
+The package output contains:
+
+- `bin/dotwall` and `bin/dotwall-ctl`
+- `lib/dotwall/dotwall-ebpf.bpf.o`
+- `share/dotwall/config.example.yaml`
+- `lib/systemd/system/dotwall.service`
+- `share/licenses/dotwall/LICENSE`
+
+The packaged daemon defaults to the installed eBPF object, so it does not need
+an explicit `--ebpf` argument. Building does not install configuration, start the
+daemon, or modify the running kernel.
+
+### NixOS module
+
+Add the repository as a flake input:
+
+```nix
+{
+  inputs.dotwall.url = "git+https://gitlab.com/rehman.anees/dotwall";
+}
+```
+
+Import the module and enable the service:
+
+```nix
+{
+  imports = [ inputs.dotwall.nixosModules.default ];
+
+  # Use a kernel with BPF LSM and BTF support.
+  boot.kernelPackages = pkgs.linuxPackages_latest;
+  services.dotwall.enable = true;
+}
+```
+
+The module checks the kernel version and LSM configuration, installs both
+commands, seeds a root-owned configuration under `/var/lib/dotwall/config`,
+creates private state and log directories, and configures logrotate. See
+[docs/nixos.md](docs/nixos.md) for module options, custom policies, and
+registration details.
+
+### Manual build and install
+
+Install the build prerequisites listed above, then:
+
+```sh
+make build
+sudo make install
+sudo systemctl daemon-reload
+sudo systemctl enable --now dotwall
+```
+
+`make install` installs the binaries, eBPF object, systemd unit, logrotate
+configuration, and an initial `/etc/dotwall/config` if one does not already
+exist. Edit `/etc/dotwall/config` before starting the service. The configuration
+and its parent directories must be root-owned and must not be writable by group
+or other users.
+
+To run directly from a checkout without installing:
+
+```sh
+make build
+sudo install -d -m 0755 /etc/dotwall
+sudo install -d -m 0700 /var/log/dotwall
+sudo install -m 0600 config.example.yaml /etc/dotwall/config
+sudo ./target/release/dotwall \
+  --config /etc/dotwall/config \
+  --ebpf target/ebpf/dotwall-ebpf.bpf.o
+```
+
+## CLI usage
+
+### `dotwall` — daemon
+
+```text
+Usage: dotwall [OPTIONS]
+
+Options:
+      --ebpf <EBPF>      Path to eBPF object file
+      --config <CONFIG>  YAML configuration file [default: /etc/dotwall/config]
+      --socket <SOCKET>  Override the configured control socket
+      --check            Validate configuration and resolve protected inodes
+                         without loading BPF
+  -h, --help             Print help
+  -V, --version          Print version
+```
+
+Start the daemon as root:
+
+```sh
+sudo dotwall --config /etc/dotwall/config
+```
+
+From a source checkout, point it at the freshly built object:
+
+```sh
+sudo dotwall \
+  --config /etc/dotwall/config \
+  --ebpf target/ebpf/dotwall-ebpf.bpf.o
+```
+
+Use `--check` to validate the configuration without loading BPF:
+
+```sh
+dotwall --config /etc/dotwall/config --check
+```
+
+`--socket` overrides `daemon.socket_path` from the YAML file. The daemon must
+run as root; privilege dropping is not supported.
+
+### `dotwall-ctl` — control client
+
+```text
+Usage: dotwall-ctl [OPTIONS] <COMMAND>
+
+Commands:
+  register    Register a binary or script (requires root)
+  unregister  Unregister a binary or script (requires root)
+  list        List registrations
+  query       Query a process's tracked identity and registered ancestors
+  reload      Reload configuration (requires root)
+  log         View recent audit events
+```
+
+Global options:
+
+| Option | Description |
+|--------|-------------|
+| `--socket <PATH>` | Daemon control socket. Default: `/run/dotwall.sock` |
+| `--json` | Print the response as JSON |
+| `--timeout <SECONDS>` | Connection/request timeout. Default: `30` |
+
+#### Register a trusted executable
+
+```sh
+sudo dotwall-ctl register \
+  --path /usr/bin/git \
+  --uid 1000 \
+  --access read
+```
+
+- `--access` accepts `read`, `config`, or `both`.
+- `--type` accepts `binary` or `script`. It is inferred from the file header
+  when omitted. Scripts registered through YAML must specify `type: script`.
+- `--hash sha256:HEX` verifies the file at registration/reload and at exec. IMA
+  must provide SHA256; hashed execution fails closed if it does not.
+- Register narrowly trusted executables, not general-purpose interpreters.
+
+Register the same executable for another UID:
+
+```sh
+sudo dotwall-ctl register --path /usr/bin/git --uid 1001 --access config
+```
+
+Register a script directly (the script must be executable via its shebang):
+
+```sh
+sudo dotwall-ctl register \
+  --path /home/alice/bin/deploy.py \
+  --uid 1000 \
+  --access both \
+  --type script
+```
+
+#### Inspect and manage registrations
+
+```sh
+dotwall-ctl list
+dotwall-ctl query --pid 1234
+sudo dotwall-ctl unregister --path /usr/bin/git --uid 1001
+sudo dotwall-ctl unregister --path /usr/bin/git
+```
+
+`list`, `query`, and `log` show only the caller's own UID and processes for
+non-root users. `unregister` without `--uid` removes every UID registered for
+that canonical path.
+
+#### Reload policy
+
+```sh
+sudo dotwall-ctl reload
+```
+
+Reload validates the entire policy before applying it. Registration changes are
+persisted atomically. Some daemon settings, such as socket path, audit log
+destination, and rescan interval, require a restart instead of a reload.
+
+#### View audit events
+
+```sh
+dotwall-ctl log --last 20
+dotwall-ctl log --path /home/alice/.ssh/id_ed25519
+dotwall-ctl log --follow
+dotwall-ctl log --follow --notify
+```
+
+`--path` filters on the protected target. `--follow` continuously fetches new
+events; `--notify` requires `--follow` and uses `notify-send` in the client's
+desktop session. Notifications do not grant access.
+
+## Configuration
+
+The installed example is [config.example.yaml](config.example.yaml). A minimal
+configuration looks like:
+
+```yaml
+daemon:
+  socket_path: /run/dotwall.sock
+  audit_log: /var/log/dotwall/events.jsonl
+
+credential_paths:
+  - /home/*/.ssh
+  - /home/*/.gnupg
+  - /home/*/.aws
+
+config_paths:
+  - /home/*/.config
+  - /home/*/.local
+
+interpreters:
+  - /bin/bash
+  - /bin/sh
+
+default_policy:
+  read_credential: deny
+  write_credential: deny
+  write_config: deny
+
+registrations: []
+```
+
+Important configuration rules:
+
+- `daemon.user` must be `root`.
+- `daemon.socket_path` and `daemon.audit_log` must be absolute paths.
+- Protected path patterns must be absolute filesystem globs.
+- The configuration must be a mutable, root-owned regular file with mode `0600`
+  (or at least not writable by group/other users). Its parent directories and
+  resolved ancestors must be root-owned and not writable by other users.
+- On NixOS, use `services.dotwall.initialConfig` instead of editing a
+  store-backed file directly. See [docs/nixos.md](docs/nixos.md).
+
+Changing `registrations` through `dotwall-ctl` rewrites the YAML file. Pending
+manual edits are not overwritten; reload them before making CLI changes.
+
+## Development
+
+```sh
+make test                 # unit, CLI, socket, and policy tests
+cargo fmt --all -- --check
+nix fmt -- --check .
+nix flake check           # package build and NixOS module test
+nix build .#dotwall
+nix run .#dotwall -- --help
+```
+
+The live enforcement test requires root, BPF LSM, tracefs, and a freshly built
+eBPF object. Run it only on a disposable compatible host:
+
+```sh
+sudo -E cargo test -p dotwall --test enforcement live_enforcement \
+  -- --ignored --test-threads=1
+```
+
+## Documentation
+
+- [config.example.yaml](config.example.yaml) — full example configuration
+- [LICENSE](LICENSE) — MIT license
