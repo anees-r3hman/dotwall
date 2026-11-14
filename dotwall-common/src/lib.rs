@@ -41,6 +41,7 @@ pub const FORK_CHILD_PID_OFFSET: usize = 20;
 pub const FORK_CHILD_PID_SIZE: usize = 4;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TrustEntry {
     pub uid: u32,
     pub access: u32,
@@ -50,12 +51,14 @@ pub struct TrustEntry {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FdKey {
     pub tgid: u32,
     pub fd: u32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FdInfo {
     pub path: [u8; MAX_PATH_LEN],
     pub access_level: u32,
@@ -68,6 +71,7 @@ pub struct FdInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct DenyEvent {
     pub pid: u32,
     pub ppid: u32,
@@ -82,7 +86,20 @@ pub struct DenyEvent {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PathKey {
     pub device: u64,
     pub inode: u64,
 }
+
+// These types are used as BPF map keys/values by the userspace daemon.
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for TrustEntry {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for FdKey {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for FdInfo {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for DenyEvent {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for PathKey {}

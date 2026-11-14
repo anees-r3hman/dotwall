@@ -13,11 +13,12 @@ use aya_ebpf::{
     maps::{HashMap, LruHashMap, RingBuf},
     programs::LsmContext,
 };
-use co_re::{file, task_struct};
+use co_re::task_struct;
 use dotwall_common::{
-    ACCESS_CONFIG, ACCESS_READ, DenyEvent, EVENT_DENY_READ, EVENT_DENY_WRITE, EXEC_FILENAME_OFFSET,
-    EXIT_GROUP_DEAD_OFFSET, FORK_CHILD_PID_OFFSET, FdInfo, MAX_COMM_LEN, MAX_PATH_LEN, O_ACCMODE,
-    O_RDONLY, O_WRONLY, PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED, PathKey, TrustEntry,
+    ACCESS_BOTH, ACCESS_CONFIG, ACCESS_READ, DenyEvent, EVENT_DENY_READ, EVENT_DENY_WRITE,
+    EXEC_FILENAME_OFFSET, EXIT_GROUP_DEAD_OFFSET, FORK_CHILD_PID_OFFSET, FdInfo, MAX_COMM_LEN,
+    MAX_PATH_LEN, O_ACCMODE, O_RDONLY, PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED, PathKey,
+    TrustEntry,
 };
 
 /// Linux EACCES error code, used to deny file access from LSM hooks.
@@ -226,7 +227,7 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     let (required_access, event_type) = match path_type {
         PATH_CREDENTIAL => {
             if is_write {
-                (ACCESS_READ, EVENT_DENY_WRITE)
+                (ACCESS_BOTH, EVENT_DENY_WRITE)
             } else {
                 (ACCESS_READ, EVENT_DENY_READ)
             }
@@ -275,7 +276,7 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     }
 
     // Step 6: Check access based on required permission
-    if trust_entry.access & required_access == 0 {
+    if trust_entry.access & required_access != required_access {
         emit_deny_event(tgid, current_uid, script_path, event_type);
         return -EACCES;
     }
@@ -404,15 +405,15 @@ pub fn trace_exec(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
     // `__data_loc` field, declared *first* in the entry (before `pid` and
     // `old_pid`), right after the common header:
     //
-    //   u32 __data_loc filename;  // offset 8 (bits [31:16] = offset from the
+    //   u32 __data_loc filename;  // offset 8 (bits [15:0] = offset from the
     //                             //   start of the trace record, bits
-    //                             //   [15: 0] = length incl. NUL)
+    //                             //   [31:16] = length incl. NUL)
     //   pid_t pid;                // offset 12
     //   pid_t old_pid;            // offset 16
     // SAFETY: read_at reads from the raw tracepoint data; offset 8 holds the
     // `__data_loc` descriptor for `filename`.
     let data_loc: u32 = unsafe { ctx.read_at(EXEC_FILENAME_OFFSET).unwrap_or(0) };
-    let str_off = (data_loc >> 16) as usize;
+    let str_off = (data_loc & 0xFFFF) as usize;
 
     if str_off == 0 {
         return 0;

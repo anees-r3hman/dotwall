@@ -1,0 +1,40 @@
+# Install as /etc/dotwall/config, owned by root and not group/world writable.
+# The configuration and socket directories must also be root-owned and secure.
+daemon:
+  user: root
+  socket_path: /run/dotwall.sock
+  log_level: info
+  rescan_interval_secs: 5
+  event_history: 1024
+
+credential_paths:
+  - /home/*/.ssh
+  - /home/*/.gnupg
+  - /home/*/.aws
+  - /home/*/.azure
+  - /home/*/.config/gcloud
+  - /home/*/.docker/config.json
+  - /home/*/.kube/config
+  - /home/*/.npmrc
+  - /home/*/.netrc
+
+config_paths:
+  - /home/*/.config
+  - /home/*/.local
+
+interpreters:
+  - /bin/bash
+  - /bin/sh
+  - /usr/bin/python3
+  - /usr/bin/perl
+  - /usr/bin/ruby
+  - /usr/bin/node
+
+default_policy:
+  read_credential: deny
+  write_credential: deny
+  write_config: deny
+
+# One UID per canonical path is supported by the current kernel map.
+# Register only narrowly trusted executables, not general-purpose interpreters.
+registrations: []

@@ -109,7 +109,9 @@ impl super_block {
     #[inline(always)]
     pub unsafe fn s_dev(&self) -> Option<u64> {
         if !self.is_null() && shim_super_block_s_dev_exists(self.as_ptr_for_core_read()) {
-            Some(shim_super_block_s_dev(self.as_ptr_for_core_read()))
+            // The kernel's internal `dev_t` is a 32-bit value.  The shim
+            // reads it as `unsigned int`; widen it to u64 to match PathKey.
+            Some(shim_super_block_s_dev(self.as_ptr_for_core_read()) as u64)
         } else {
             None
         }

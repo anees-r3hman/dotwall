@@ -26,7 +26,7 @@
 
 struct super_block
 {
-	unsigned long s_dev;
+	unsigned int s_dev;
 } __attribute__((preserve_access_index));
 
 SHIM(super_block, s_dev);
