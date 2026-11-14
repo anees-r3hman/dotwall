@@ -58,7 +58,7 @@ fn config_check_runs_without_bpf_or_root() {
     fs::write(
         &config,
         format!(
-            "credential_paths: [{}]\nconfig_paths: []\n",
+            "credential_paths: [{}]\nconfig_paths: []\ninterpreters: []\n",
             secrets.display()
         ),
     )

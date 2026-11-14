@@ -530,7 +530,12 @@ mod tests {
 
     fn state(dir: &Path) -> State<FakeMaps> {
         let path = dir.join("config");
-        fs::write(&path, "credential_paths: []\nconfig_paths: []\n").unwrap();
+        // These tests exercise policy transactions, not host interpreter trust.
+        fs::write(
+            &path,
+            "credential_paths: []\nconfig_paths: []\ninterpreters: []\n",
+        )
+        .unwrap();
         let config = Config::load(&path).unwrap();
         let config_revision = fs::read(&path).unwrap();
         let snapshot = policy::snapshot(&config, Path::new("/bin/daemon")).unwrap();
@@ -609,7 +614,7 @@ mod tests {
         let path = dir.path().join("script");
         fs::write(&path, "hello").unwrap();
         let mut state = state(dir.path());
-        let edited = "credential_paths: []\nconfig_paths: []\ndaemon:\n  event_history: 23\n";
+        let edited = "credential_paths: []\nconfig_paths: []\ninterpreters: []\ndaemon:\n  event_history: 23\n";
         fs::write(&state.config_path, edited).unwrap();
         assert!(state.handle(register(path.clone(), 1000), 0).is_err());
         assert_eq!(fs::read_to_string(&state.config_path).unwrap(), edited);
@@ -700,7 +705,7 @@ mod tests {
         assert_eq!(state.config.daemon.rescan_interval_secs, 5);
         fs::write(
             &state.config_path,
-            "credential_paths: []\nconfig_paths: []\ndaemon:\n  event_history: 2",
+            "credential_paths: []\nconfig_paths: []\ninterpreters: []\ndaemon:\n  event_history: 2",
         )
         .unwrap();
         state.handle(Request::Reload, 0).unwrap();

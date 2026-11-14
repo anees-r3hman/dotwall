@@ -217,6 +217,7 @@ mod tests {
             registrations: vec![entry],
             credential_paths: Vec::new(),
             config_paths: Vec::new(),
+            interpreters: Vec::new(),
             ..crate::config::Config::default()
         };
         let snapshot = policy::snapshot(&config, &path).unwrap();

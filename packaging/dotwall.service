@@ -1,0 +1,32 @@
+[Unit]
+Description=dotwall credential protection daemon
+After=local-fs.target
+Before=multi-user.target
+ConditionPathExists=/etc/dotwall/config
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=90
+ExecStart=/usr/bin/dotwall --config /etc/dotwall/config --ebpf /usr/lib/dotwall/dotwall-ebpf.bpf.o
+ExecReload=/usr/bin/dotwall-ctl reload
+Restart=on-failure
+RestartSec=5
+User=root
+LimitMEMLOCK=infinity
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_AUDIT_WRITE CAP_SYS_RESOURCE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/dotwall /var/log/dotwall /run
+LogsDirectory=dotwall
+LogsDirectoryMode=0700
+PrivateTmp=yes
+ProtectHome=no
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

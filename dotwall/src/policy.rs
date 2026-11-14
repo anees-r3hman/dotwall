@@ -527,6 +527,7 @@ pub fn apply(maps: &mut impl Maps, old: &Snapshot, new: &Snapshot) -> Result<()>
 pub(crate) mod tests {
     use super::*;
     use crate::protocol::Access;
+    use std::os::unix::fs::PermissionsExt;
 
     #[derive(Default)]
     pub struct FakeMaps {
@@ -597,10 +598,13 @@ pub(crate) mod tests {
     #[test]
     fn missing_literal_tails_get_rules_and_replacements_keep_anchor() {
         let dir = tempfile::tempdir().unwrap();
+        // Keep this directory replaceable even when tests run under fakeroot.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
         let root = dir.path().join("absent/credentials");
         let config = Config {
             credential_paths: vec![root.to_str().unwrap().into()],
             config_paths: Vec::new(),
+            interpreters: Vec::new(),
             ..Config::default()
         };
         assert_eq!(
