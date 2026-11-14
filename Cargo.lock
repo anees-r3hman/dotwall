@@ -422,6 +422,7 @@ dependencies = [
  "dotwall-common",
  "glob",
  "libc",
+ "object",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1192,6 +1193,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cargo_metadata",
+ "object",
 ]
 
 [[package]]

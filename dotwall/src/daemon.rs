@@ -1,8 +1,9 @@
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
+    os::fd::AsRawFd,
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        net::UnixListener as StdUnixListener,
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -19,6 +20,7 @@ use tokio::{
 };
 
 use crate::{
+    audit::{AuditLog, AuditNetlink},
     config::Config,
     events::{self, History},
     kernel::Kernel,
@@ -40,6 +42,7 @@ struct State<M> {
     attribution: Arc<RwLock<Registrations>>,
     secure_config: bool,
     config_revision: Vec<u8>,
+    last_dropped: u64,
 }
 
 impl<M: Maps> State<M> {
@@ -69,22 +72,7 @@ impl<M: Maps> State<M> {
         if let Some(revision) = revision {
             self.config_revision = revision;
         }
-        self.warn_interpreter_trust();
         Ok(())
-    }
-
-    fn warn_interpreter_trust(&self) {
-        for interpreter in &self.config.interpreters {
-            if let Ok(path) = fs::canonicalize(interpreter)
-                && self
-                    .config
-                    .registrations
-                    .iter()
-                    .any(|entry| entry.path == path)
-            {
-                tracing::warn!(interpreter = ?path, "trusting an interpreter can grant its scripts access; script argument resolution is not enforced by the current eBPF ABI");
-            }
-        }
     }
 
     fn check_config(&self) -> Result<()> {
@@ -115,18 +103,20 @@ impl<M: Maps> State<M> {
             } => {
                 self.check_config()?;
                 self.check_revision()?;
-                let mut entry = policy::validate_registration(Registration {
+                let entry_type = entry_type
+                    .map(Ok)
+                    .unwrap_or_else(|| policy::detect_type(&path))?;
+                let entry = policy::validate_registration(Registration {
                     path,
                     uid,
                     access,
-                    entry_type: entry_type.unwrap_or_default(),
+                    entry_type,
                     hash,
                 })?;
-                if entry_type.is_none() {
-                    entry.entry_type = policy::detect_type(&entry.path)?;
-                }
                 let mut config = self.config.clone();
-                config.registrations.retain(|old| old.path != entry.path);
+                config
+                    .registrations
+                    .retain(|old| old.path != entry.path || old.uid != uid);
                 config.registrations.push(entry.clone());
                 config.registrations.sort_by(|a, b| a.path.cmp(&b.path));
                 self.commit(config, true)?;
@@ -138,7 +128,7 @@ impl<M: Maps> State<M> {
                     ),
                 })
             }
-            Request::Unregister { path } => {
+            Request::Unregister { path, uid } => {
                 self.check_config()?;
                 self.check_revision()?;
                 policy::path_bytes(&path)?;
@@ -146,7 +136,9 @@ impl<M: Maps> State<M> {
                 let path = fs::canonicalize(&path).unwrap_or(path);
                 let mut config = self.config.clone();
                 let before = config.registrations.len();
-                config.registrations.retain(|entry| entry.path != path);
+                config
+                    .registrations
+                    .retain(|entry| entry.path != path || uid.is_some_and(|uid| entry.uid != uid));
                 if config.registrations.len() == before {
                     bail!("path is not registered: {}", path.display());
                 }
@@ -168,7 +160,7 @@ impl<M: Maps> State<M> {
                 pid,
                 peer_uid,
                 &self.maps,
-                &self.snapshot.trust,
+                &self.snapshot,
             )?)),
             Request::Reload => {
                 self.check_config()?;
@@ -177,9 +169,11 @@ impl<M: Maps> State<M> {
                 if config.daemon.socket_path != self.config.daemon.socket_path
                     || config.daemon.log_level != self.config.daemon.log_level
                     || config.daemon.rescan_interval_secs != self.config.daemon.rescan_interval_secs
+                    || config.daemon.audit_log != self.config.daemon.audit_log
+                    || config.daemon.auditd != self.config.daemon.auditd
                 {
                     bail!(
-                        "socket_path, log_level, and rescan_interval_secs changes require a daemon restart"
+                        "socket, logging destination/filter, and rescan interval changes require a daemon restart"
                     );
                 }
                 self.commit(config, false)?;
@@ -206,13 +200,24 @@ impl<M: Maps> State<M> {
     }
 
     fn rescan(&mut self) -> Result<()> {
-        let paths = policy::resolve_paths(&self.config)?;
-        let new = Snapshot {
-            trust: self.snapshot.trust.clone(),
-            paths,
-        };
+        let mut new = self.snapshot.clone();
+        policy::refresh_paths(&mut new, &self.config)?;
+        new.entries.retain(|key, entry| {
+            let valid = fs::metadata(process::decode_path(&entry.path)).is_ok_and(|metadata| policy::path_key(&metadata) == key.file && policy::version(&metadata) == entry.version);
+            if !valid { tracing::warn!(uid = key.uid, path = ?process::decode_path(&entry.path), "registration changed; revoking runtime access until explicit reload/register"); }
+            valid
+        });
         policy::apply(&mut self.maps, &self.snapshot, &new)?;
         self.snapshot = new;
+        let dropped = self.maps.dropped_events()?;
+        if dropped > self.last_dropped {
+            tracing::warn!(
+                lost = dropped - self.last_dropped,
+                total = dropped,
+                "kernel audit ring overflow"
+            );
+        }
+        self.last_dropped = dropped;
         Ok(())
     }
 }
@@ -223,10 +228,39 @@ struct SocketGuard {
     path: PathBuf,
     device: u64,
     inode: u64,
+    _lock: File,
 }
 
 impl SocketGuard {
     fn bind(path: &Path) -> Result<(UnixListener, Self)> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.with_extension("lock"))?;
+        let metadata = lock.metadata()?;
+        // SAFETY: geteuid and flock use a valid descriptor and constant flags.
+        let owner = unsafe { libc::geteuid() };
+        if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+            bail!("insecure control socket lock file");
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            bail!("another dotwall daemon holds the control socket lock");
+        }
+        if let Ok(existing) = fs::symlink_metadata(path)
+            && existing.file_type().is_socket()
+            && existing.uid() == owner
+            && StdUnixStream::connect(path)
+                .is_err_and(|error| error.raw_os_error() == Some(libc::ECONNREFUSED))
+        {
+            let current = fs::symlink_metadata(path)?;
+            if current.dev() == existing.dev() && current.ino() == existing.ino() {
+                fs::remove_file(path)?;
+            }
+        }
         let listener = StdUnixListener::bind(path).with_context(|| {
             format!(
                 "cannot bind {}; if a stale socket exists, remove it explicitly",
@@ -238,6 +272,7 @@ impl SocketGuard {
             path: path.to_path_buf(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            _lock: lock,
         };
         // All authorization uses SO_PEERCRED, not filesystem write permission.
         fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
@@ -314,6 +349,19 @@ pub async fn run(
     policy::path_bytes(&daemon_path)?;
     let snapshot = policy::snapshot(&config, &daemon_path)?;
     let history = Arc::new(Mutex::new(History::new(config.daemon.event_history)));
+    let mut audit_log = config
+        .daemon
+        .audit_log
+        .as_ref()
+        .map(|path| AuditLog::open(path))
+        .transpose()?;
+    if let Some(log) = &mut audit_log {
+        history
+            .lock()
+            .unwrap()
+            .restore(log.tail(config.daemon.event_history)?);
+    }
+    let mut auditd = config.daemon.auditd.then(AuditNetlink::open).transpose()?;
     let attribution = Arc::new(RwLock::new(policy::registrations(&config.registrations)?));
     let socket = socket_override
         .as_ref()
@@ -325,16 +373,13 @@ pub async fn run(
     let (listener, _socket_guard) = SocketGuard::bind(socket)?;
     let (mut kernel, mut maps, ring) = Kernel::load(&ebpf_path)?;
     policy::apply(&mut maps, &Snapshot::default(), &snapshot)?;
-    maps.seed_daemon(&daemon_path)?;
     // Register signals before attaching protection so startup can be interrupted safely.
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     kernel.attach()?;
+    crate::service::notify("READY=1\nSTATUS=Credential protection active");
     tracing::info!(socket = ?socket, registrations = config.registrations.len(), protected_inodes = snapshot.paths.len(), "dotwall daemon started");
-    tracing::warn!(
-        "inode-cache enforcement does not protect newly created/replaced files until the next rescan; pre-existing processes must exec again to be tracked"
-    );
     let rescan_interval = Duration::from_secs(config.daemon.rescan_interval_secs);
     let config_revision = fs::read(&config_path)?;
     let state = Arc::new(Mutex::new(State {
@@ -347,8 +392,8 @@ pub async fn run(
         attribution: attribution.clone(),
         secure_config: true,
         config_revision,
+        last_dropped: 0,
     }));
-    state.lock().unwrap().warn_interpreter_trust();
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut clients = JoinSet::new();
     let (shutdown, mut scanner_shutdown) = watch::channel(false);
@@ -397,14 +442,23 @@ pub async fn run(
             drop(ready);
             let history = history.clone();
             let trust = attribution.read().unwrap().clone();
-            tokio::task::spawn_blocking(move || {
-                for mut record in records {
+            let (next_log, next_auditd) = tokio::task::spawn_blocking(move || {
+                let records: Vec<_> = records.into_iter().map(|mut record| {
                     record.ancestor = process::registered_ancestor(record.ppid, record.uid, &trust)
                         .map(|entry| entry.path);
+                    if record.script.as_os_str().is_empty() { record.script = fs::read_link(format!("/proc/{}/exe", record.pid)).unwrap_or_default(); }
+                    record
+                }).collect();
+                if let Some(log) = &mut audit_log && let Err(error) = log.append(&records) { tracing::error!(%error, "audit file write failed; retaining events in memory and tracing output"); }
+                for record in records {
+                    if let Some(audit) = &mut auditd && let Err(error) = audit.send(&record) { tracing::warn!(%error, "auditd delivery failed"); }
                     history.lock().unwrap().push(record);
                 }
+                (audit_log, auditd)
             })
             .await?;
+            audit_log = next_log;
+            auditd = next_auditd;
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -450,6 +504,7 @@ pub async fn run(
         }
     };
     drop(listener);
+    crate::service::notify("STOPPING=1\nSTATUS=Stopping credential protection");
     let _ = shutdown.send(true);
     // Let admitted requests and blocking map operations finish before detaching.
     // Incomplete socket reads/writes are bounded by CONNECTION_TIMEOUT.
@@ -492,6 +547,7 @@ mod tests {
             attribution: Arc::new(RwLock::new(Registrations::new())),
             secure_config: false,
             config_revision,
+            last_dropped: 0,
         }
     }
 
@@ -524,7 +580,9 @@ mod tests {
             matches!(state.handle(Request::List, 2000).unwrap(), Response::Registrations(entries) if entries.is_empty())
         );
         fs::remove_file(&path).unwrap();
-        state.handle(Request::Unregister { path }, 0).unwrap();
+        state
+            .handle(Request::Unregister { path, uid: None }, 0)
+            .unwrap();
         assert!(
             Config::load(&state.config_path)
                 .unwrap()
@@ -578,6 +636,14 @@ mod tests {
                 operation: "read".into(),
                 comm: "cat".into(),
                 path: "/bin/cat".into(),
+                script: "/bin/cat".into(),
+                allowed: false,
+                path_truncated: false,
+                hook: "file_open".into(),
+                device: 1,
+                inode: 2,
+                boot_id: "test".into(),
+                observed_unix_ns: 0,
                 timestamp_ns: 0,
                 ancestor: None,
             });
@@ -616,7 +682,8 @@ mod tests {
             state
                 .handle(
                     Request::Unregister {
-                        path: "/bin/cat".into()
+                        path: "/bin/cat".into(),
+                        uid: None
                     },
                     1000
                 )
@@ -673,5 +740,15 @@ mod tests {
         fs::write(&path, "replacement").unwrap();
         drop(guard);
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    #[tokio::test]
+    async fn stale_socket_recovered_without_overwriting_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        drop(StdUnixListener::bind(&path).unwrap());
+        let (_listener, guard) = SocketGuard::bind(&path).unwrap();
+        drop(guard);
+        assert!(!path.exists());
     }
 }

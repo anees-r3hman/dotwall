@@ -1,38 +1,55 @@
 use std::{
+    borrow::BorrowMut,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
 use aya::{
-    Btf, Ebpf, EbpfLoader,
-    maps::{HashMap, Map, MapData, MapError, RingBuf},
+    Btf, Ebpf, EbpfLoader, Pod,
+    maps::{Array, HashMap, Map, MapData, PerCpuArray, RingBuf},
     programs::{Lsm, TracePoint},
 };
-use dotwall_common::{MAX_PATH_LEN, PathKey, TrustEntry};
+use dotwall_common::{
+    POLICY_LOG_ACCESS, PathAnchor, PathKey, PathRuleKey, PolicyState, ProcessIdentity, TrustEntry,
+    TrustKey,
+};
 
 use crate::{
-    policy::{self, FileId, Maps},
-    process,
-    protocol::Registration,
-    tracefs,
+    policy::{self, Maps, Snapshot},
+    process, tracefs,
 };
 
 pub struct Kernel {
-    // Keep all programs and their links alive until shutdown. Nothing is pinned.
     ebpf: Ebpf,
     _logger: Option<aya_log::EbpfLogger>,
 }
-
 pub struct BpfMaps {
-    trust: HashMap<MapData, [u8; MAX_PATH_LEN], TrustEntry>,
+    trust: HashMap<MapData, TrustKey, TrustEntry>,
     paths: HashMap<MapData, PathKey, u8>,
-    processes: HashMap<MapData, u32, [u8; MAX_PATH_LEN]>,
+    anchors: HashMap<MapData, PathKey, PathAnchor>,
+    rules: HashMap<MapData, PathRuleKey, u8>,
+    interpreters: HashMap<MapData, PathKey, dotwall_common::FileVersion>,
+    epochs: HashMap<MapData, PathKey, u64>,
+    processes: HashMap<MapData, u32, ProcessIdentity>,
+    state: Array<MapData, PolicyState>,
+    dropped: PerCpuArray<MapData, u64>,
+    generation: u64,
+    revocations: BTreeMap<PathKey, u64>,
 }
 
 fn take_map(ebpf: &mut Ebpf, name: &str) -> Result<Map> {
     ebpf.take_map(name)
-        .with_context(|| format!("eBPF object is missing map {name}"))
+        .with_context(|| format!("eBPF object is missing map {name}; rebuild the object"))
+}
+
+fn clear<T: BorrowMut<MapData>, K: Pod, V: Pod>(map: &mut HashMap<T, K, V>) -> Result<()> {
+    let keys: Vec<_> = map.keys().collect::<std::result::Result<_, _>>()?;
+    for key in keys {
+        map.remove(&key)?;
+    }
+    Ok(())
 }
 
 impl Kernel {
@@ -40,33 +57,34 @@ impl Kernel {
         tracefs::validate_kernel_layout().context("kernel tracepoint layout validation failed")?;
         let bytes = fs::read(path)
             .with_context(|| format!("failed to read eBPF object {}", path.display()))?;
-        // Old kernels account BPF memory against RLIMIT_MEMLOCK. Failure is not
-        // fatal on modern kernels with cgroup-based accounting.
         let limit = libc::rlimit {
             rlim_cur: libc::RLIM_INFINITY,
             rlim_max: libc::RLIM_INFINITY,
         };
-        // SAFETY: limit points to an initialized rlimit structure.
+        // SAFETY: initialized rlimit and the Linux setrlimit syscall.
         if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) } != 0 {
             tracing::debug!(error = %std::io::Error::last_os_error(), "could not raise memlock limit");
         }
         let mut ebpf = EbpfLoader::new()
-            .set_max_entries("trust_db", policy::MAX_TRUST_ENTRIES as u32)
-            .set_max_entries("path_cache", policy::MAX_PATH_ENTRIES as u32)
             .load(&bytes)
             .context("failed to load eBPF object (check BPF privileges and kernel BTF)")?;
         let logger = if ebpf.map("AYA_LOGS").is_some() {
-            Some(
-                aya_log::EbpfLogger::init(&mut ebpf)
-                    .context("failed to initialize eBPF logging")?,
-            )
+            Some(aya_log::EbpfLogger::init(&mut ebpf)?)
         } else {
             None
         };
         let maps = BpfMaps {
             trust: HashMap::try_from(take_map(&mut ebpf, "trust_db")?)?,
             paths: HashMap::try_from(take_map(&mut ebpf, "path_cache")?)?,
+            anchors: HashMap::try_from(take_map(&mut ebpf, "path_anchors")?)?,
+            rules: HashMap::try_from(take_map(&mut ebpf, "path_rules")?)?,
+            interpreters: HashMap::try_from(take_map(&mut ebpf, "interpreters")?)?,
+            epochs: HashMap::try_from(take_map(&mut ebpf, "file_epochs")?)?,
             processes: HashMap::try_from(take_map(&mut ebpf, "pid_to_script")?)?,
+            state: Array::try_from(take_map(&mut ebpf, "policy_state")?)?,
+            dropped: PerCpuArray::try_from(take_map(&mut ebpf, "dropped_events")?)?,
+            generation: 0,
+            revocations: BTreeMap::new(),
         };
         let events = RingBuf::try_from(take_map(&mut ebpf, "deny_events")?)?;
         Ok((
@@ -79,10 +97,8 @@ impl Kernel {
         ))
     }
 
-    /// Called only after the complete policy and daemon identity are populated.
     pub fn attach(&mut self) -> Result<()> {
         for (name, event) in [
-            ("trace_exec", "sched_process_exec"),
             ("trace_fork", "sched_process_fork"),
             ("trace_exit", "sched_process_exit"),
         ] {
@@ -91,83 +107,162 @@ impl Kernel {
                 .program_mut(name)
                 .with_context(|| format!("missing eBPF program {name}"))?
                 .try_into()?;
-            program
-                .load()
-                .with_context(|| format!("failed to load {name}"))?;
-            program
-                .attach("sched", event)
-                .with_context(|| format!("failed to attach sched:{event}"))?;
+            program.load()?;
+            program.attach("sched", event)?;
         }
-        let btf = Btf::from_sys_fs().context("kernel BTF is unavailable")?;
+        let btf = Btf::from_sys_fs().context("kernel BTF unavailable")?;
+        // Install script identity hooks before file enforcement.
         for (name, hook) in [
+            ("dotwall_bprm_check", "bprm_check_security"),
+            ("dotwall_bprm_committed", "bprm_committed_creds"),
             ("dotwall_file_open", "file_open"),
+            ("dotwall_file_permission", "file_permission"),
             ("dotwall_file_ioctl", "file_ioctl"),
+            ("dotwall_file_receive", "file_receive"),
+            ("dotwall_mmap_file", "mmap_file"),
+            ("dotwall_file_mprotect", "file_mprotect"),
+            ("dotwall_file_truncate", "file_truncate"),
+            ("dotwall_inode_create", "inode_create"),
+            ("dotwall_inode_mkdir", "inode_mkdir"),
+            ("dotwall_inode_unlink", "inode_unlink"),
+            ("dotwall_inode_rmdir", "inode_rmdir"),
+            ("dotwall_inode_symlink", "inode_symlink"),
+            ("dotwall_inode_mknod", "inode_mknod"),
+            ("dotwall_inode_setattr", "inode_setattr"),
+            ("dotwall_inode_setxattr", "inode_setxattr"),
+            ("dotwall_inode_removexattr", "inode_removexattr"),
+            ("dotwall_inode_set_acl", "inode_set_acl"),
+            ("dotwall_inode_remove_acl", "inode_remove_acl"),
+            ("dotwall_inode_link", "inode_link"),
+            ("dotwall_inode_rename", "inode_rename"),
+            ("dotwall_inode_post_setattr", "inode_post_setattr"),
+            ("dotwall_inode_post_setxattr", "inode_post_setxattr"),
+            ("dotwall_inode_post_removexattr", "inode_post_removexattr"),
+            ("dotwall_inode_post_set_acl", "inode_post_set_acl"),
+            ("dotwall_inode_post_remove_acl", "inode_post_remove_acl"),
+            ("dotwall_inode_free", "inode_free_security"),
         ] {
             let program: &mut Lsm = self
                 .ebpf
                 .program_mut(name)
-                .with_context(|| format!("missing eBPF program {name}"))?
+                .with_context(|| format!("missing eBPF program {name}; rebuild the object"))?
                 .try_into()?;
             program
                 .load(hook, &btf)
-                .with_context(|| format!("failed to load LSM {hook}"))?;
-            program.attach().with_context(|| {
-                format!("failed to attach LSM {hook}; ensure bpf is in /sys/kernel/security/lsm")
-            })?;
+                .with_context(|| format!("failed to verify LSM {hook}"))?;
+            program
+                .attach()
+                .with_context(|| format!("failed to attach LSM {hook}"))?;
         }
         Ok(())
-    }
-}
-
-impl BpfMaps {
-    pub fn seed_daemon(&mut self, path: &Path) -> Result<()> {
-        self.processes
-            .insert(std::process::id(), policy::path_bytes(path)?, 0)?;
-        Ok(())
-    }
-}
-
-fn remove_result(result: std::result::Result<(), MapError>) -> Result<()> {
-    match result {
-        Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
-        Err(MapError::SyscallError(error))
-            if error.io_error.raw_os_error() == Some(libc::ENOENT) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
     }
 }
 
 impl Maps for BpfMaps {
-    fn put_trust(&mut self, registration: &Registration) -> Result<()> {
-        self.trust.insert(
-            policy::path_bytes(&registration.path)?,
-            policy::trust_entry(registration)?,
+    fn replace(&mut self, snapshot: &Snapshot) -> Result<()> {
+        self.generation = self.generation.wrapping_add(1);
+        self.state.set(
+            0,
+            PolicyState {
+                generation: self.generation,
+                ready: 0,
+                flags: 0,
+            },
+            0,
+        )?;
+        let current: Vec<_> = self.trust.iter().collect::<std::result::Result<_, _>>()?;
+        self.revocations.retain(|id, _| {
+            current.iter().any(|(key, _)| key.file == *id)
+                || snapshot.entries.keys().any(|key| key.file == *id)
+        });
+        for (key, entry) in current {
+            if self.epochs.get(&key.file, 0).is_ok_and(|epoch| epoch == 0) {
+                self.revocations.insert(key.file, entry.epoch);
+            }
+        }
+        clear(&mut self.trust)?;
+        clear(&mut self.paths)?;
+        clear(&mut self.rules)?;
+        clear(&mut self.anchors)?;
+        clear(&mut self.interpreters)?;
+        clear(&mut self.epochs)?;
+        for (key, value) in &snapshot.entries {
+            self.trust.insert(key, value, 0)?;
+            self.epochs.insert(
+                key.file,
+                if self.revocations.get(&key.file) == Some(&value.epoch) {
+                    0
+                } else {
+                    value.epoch
+                },
+                0,
+            )?;
+        }
+        for ((device, inode), value) in &snapshot.paths {
+            self.paths.insert(
+                PathKey {
+                    device: *device,
+                    inode: *inode,
+                },
+                value,
+                0,
+            )?;
+        }
+        for (key, value) in &snapshot.rules {
+            self.rules.insert(key, value, 0)?;
+        }
+        for (key, value) in &snapshot.anchors {
+            self.anchors.insert(key, value, 0)?;
+        }
+        for (key, value) in &snapshot.interpreters {
+            self.interpreters.insert(key, value, 0)?;
+        }
+        self.state.set(
+            0,
+            PolicyState {
+                generation: self.generation,
+                ready: 1,
+                flags: if snapshot.log_access {
+                    POLICY_LOG_ACCESS
+                } else {
+                    0
+                },
+            },
             0,
         )?;
         Ok(())
     }
 
-    fn remove_trust(&mut self, path: &Path) -> Result<()> {
-        remove_result(self.trust.remove(&policy::path_bytes(path)?))
-    }
-
-    fn put_path(&mut self, (device, inode): FileId, classification: u8) -> Result<()> {
-        self.paths
-            .insert(PathKey { device, inode }, classification, 0)?;
-        Ok(())
-    }
-
-    fn remove_path(&mut self, (device, inode): FileId) -> Result<()> {
-        remove_result(self.paths.remove(&PathKey { device, inode }))
-    }
-
     fn tracked_path(&self, pid: u32) -> Result<Option<PathBuf>> {
-        match self.processes.get(&pid, 0) {
-            Ok(path) => Ok(Some(process::decode_path(&path))),
-            Err(MapError::KeyNotFound) => Ok(None),
-            Err(error) => Err(error.into()),
+        let record = match self.processes.get(&pid, 0) {
+            Ok(record) => record,
+            Err(aya::maps::MapError::KeyNotFound) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = fs::metadata(format!("/proc/{pid}/exe"))?;
+        if policy::path_key(&metadata) != record.executable
+            || self.interpreters.get(&record.executable, 0).ok() != Some(policy::version(&metadata))
+            || process::start_ticks(pid)? != process::ns_to_ticks(record.start_time)?
+        {
+            return Ok(None);
         }
+        let status_uid = process::real_uid(pid)?;
+        let key = TrustKey {
+            file: record.script,
+            uid: status_uid,
+            _pad: 0,
+        };
+        if let Ok(entry) = self.trust.get(&key, 0)
+            && entry.epoch == record.epoch
+            && entry.version == record.version
+            && self.epochs.get(&key.file, 0)? == record.epoch
+        {
+            return Ok(Some(process::decode_path(&entry.path)));
+        }
+        Ok(None)
+    }
+
+    fn dropped_events(&self) -> Result<u64> {
+        Ok(self.dropped.get(&0, 0)?.iter().copied().sum())
     }
 }

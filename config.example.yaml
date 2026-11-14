@@ -6,6 +6,10 @@ daemon:
   log_level: info
   rescan_interval_secs: 5
   event_history: 1024
+  log_access: false
+  # Set null to retain only the bounded in-memory history and tracing output.
+  audit_log: /var/log/dotwall/events.jsonl
+  auditd: false
 
 credential_paths:
   - /home/*/.ssh
@@ -35,6 +39,6 @@ default_policy:
   write_credential: deny
   write_config: deny
 
-# One UID per canonical path is supported by the current kernel map.
+# The same executable can be registered separately for multiple UIDs.
 # Register only narrowly trusted executables, not general-purpose interpreters.
 registrations: []

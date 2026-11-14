@@ -68,6 +68,9 @@ pub struct DaemonConfig {
     pub log_level: String,
     pub rescan_interval_secs: u64,
     pub event_history: usize,
+    pub log_access: bool,
+    pub audit_log: Option<PathBuf>,
+    pub auditd: bool,
 }
 
 impl Default for DaemonConfig {
@@ -78,6 +81,9 @@ impl Default for DaemonConfig {
             log_level: "info".into(),
             rescan_interval_secs: 5,
             event_history: 1024,
+            log_access: false,
+            audit_log: None,
+            auditd: false,
         }
     }
 }
@@ -122,8 +128,8 @@ impl Config {
         if !self.daemon.socket_path.is_absolute() {
             bail!("daemon.socket_path must be absolute");
         }
-        if self.daemon.rescan_interval_secs == 0 {
-            bail!("daemon.rescan_interval_secs must be greater than zero");
+        if !(1..=86400).contains(&self.daemon.rescan_interval_secs) {
+            bail!("daemon.rescan_interval_secs must be between 1 and 86400");
         }
         // Bound retained events and client-requested log batches.
         if !(1..=1024).contains(&self.daemon.event_history) {
@@ -139,6 +145,14 @@ impl Config {
         }
         for interpreter in &self.interpreters {
             policy::path_bytes(interpreter)?;
+        }
+        if self
+            .daemon
+            .audit_log
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            bail!("daemon.audit_log must be absolute");
         }
         Ok(())
     }

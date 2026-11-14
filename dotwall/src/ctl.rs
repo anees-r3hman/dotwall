@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -38,7 +38,7 @@ enum Command {
         /// Entry type; inferred from the file header if omitted
         #[arg(long = "type", value_enum)]
         entry_type: Option<EntryType>,
-        /// Verify this SHA256 at registration/reload (not at each execution)
+        /// Verify SHA256 at registration/reload and execution (requires IMA SHA256)
         #[arg(long)]
         hash: Option<String>,
     },
@@ -46,6 +46,9 @@ enum Command {
     Unregister {
         #[arg(long)]
         path: PathBuf,
+        /// Remove only this UID's registration; otherwise remove every UID
+        #[arg(long)]
+        uid: Option<u32>,
     },
     /// List registrations (non-root users see their own UID only)
     List,
@@ -56,12 +59,18 @@ enum Command {
     },
     /// Reload configuration (requires root)
     Reload,
-    /// View recent deny events; --path matches the executable/script, not the target file
+    /// View recent audit events; --path matches the protected target
     Log {
         #[arg(long, default_value_t = 20)]
         last: usize,
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Continuously fetch new events until interrupted
+        #[arg(long)]
+        follow: bool,
+        /// Notify this client's desktop session about new denials
+        #[arg(long, requires = "follow")]
+        notify: bool,
     },
 }
 
@@ -87,13 +96,14 @@ impl Command {
                 entry_type,
                 hash,
             },
-            Self::Unregister { path } => Request::Unregister {
+            Self::Unregister { path, uid } => Request::Unregister {
                 path: absolute(path)?,
+                uid,
             },
             Self::List => Request::List,
             Self::Query { pid } => Request::Query { pid },
             Self::Reload => Request::Reload,
-            Self::Log { last, path } => Request::Log {
+            Self::Log { last, path, .. } => Request::Log {
                 last,
                 path: path.map(absolute).transpose()?,
             },
@@ -130,7 +140,7 @@ fn display(response: &Response) {
                 info.tracked_path
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "unknown (process must exec again)".into())
+                    .unwrap_or_else(|| "unknown".into())
             );
             match &info.registration {
                 Some(entry) => {
@@ -148,7 +158,8 @@ fn display(response: &Response) {
         Response::Events(records) => {
             for record in records {
                 println!(
-                    "DENY timestamp_ns={} uid={} pid={} ppid={} comm={:?} op={} script={:?} ancestor={:?}",
+                    "{} timestamp_ns={} uid={} pid={} ppid={} comm={:?} op={} path={:?} script={:?} ancestor={:?}",
+                    if record.allowed { "ALLOW" } else { "DENY" },
                     record.timestamp_ns,
                     record.uid,
                     record.pid,
@@ -156,6 +167,7 @@ fn display(response: &Response) {
                     record.comm,
                     record.operation,
                     record.path,
+                    record.script,
                     record.ancestor
                 );
             }
@@ -167,27 +179,96 @@ fn display(response: &Response) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let (follow, mut notify) = match &cli.command {
+        Command::Log { follow, notify, .. } => (*follow, *notify),
+        _ => (false, false),
+    };
     let request = cli.command.request()?;
-    let response: Response = tokio::time::timeout(Duration::from_secs(cli.timeout), async {
-        let mut stream = UnixStream::connect(&cli.socket).await.with_context(|| {
+    let response = exchange(&cli.socket, cli.timeout, &request).await?;
+    output(&response, cli.json)?;
+    if !follow {
+        return Ok(());
+    }
+    let mut seen = match response {
+        Response::Events(records) => records.iter().map(event_key).collect::<BTreeSet<_>>(),
+        _ => bail!("unexpected response to log command"),
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = interval.tick() => (),
+        }
+        let Response::Events(records) = exchange(&cli.socket, cli.timeout, &request).await? else {
+            bail!("unexpected response to log command");
+        };
+        let next_seen: BTreeSet<_> = records.iter().map(event_key).collect();
+        let fresh: Vec<_> = records
+            .into_iter()
+            .filter(|record| !seen.contains(&event_key(record)))
+            .collect();
+        seen = next_seen;
+        if fresh.is_empty() {
+            continue;
+        }
+        if notify {
+            for record in fresh.iter().filter(|record| !record.allowed) {
+                let result = tokio::process::Command::new("notify-send")
+                    .args(["--app-name=dotwall", "dotwall denied file access"])
+                    .arg(format!(
+                        "uid={} pid={} {} {:?}",
+                        record.uid, record.pid, record.operation, record.path
+                    ))
+                    .status()
+                    .await;
+                if !result.is_ok_and(|status| status.success()) {
+                    eprintln!("desktop notifications unavailable; continuing event stream");
+                    notify = false;
+                    break;
+                }
+            }
+        }
+        output(&Response::Events(fresh), cli.json)?;
+    }
+    Ok(())
+}
+
+fn event_key(record: &protocol::EventRecord) -> (String, u64, u32, String, bool, PathBuf) {
+    (
+        record.boot_id.clone(),
+        record.timestamp_ns,
+        record.pid,
+        record.hook.clone(),
+        record.allowed,
+        record.path.clone(),
+    )
+}
+
+async fn exchange(socket: &std::path::Path, timeout: u64, request: &Request) -> Result<Response> {
+    tokio::time::timeout(Duration::from_secs(timeout), async {
+        let mut stream = UnixStream::connect(socket).await.with_context(|| {
             format!(
                 "cannot connect to {}; is dotwall running?",
-                cli.socket.display()
+                socket.display()
             )
         })?;
-        protocol::send(&mut stream, &request).await?;
+        protocol::send(&mut stream, request).await?;
         protocol::receive(&mut stream).await
     })
     .await
-    .context("daemon request timed out")??;
-    if cli.json {
-        println!("{}", serde_json::to_string_pretty(&response)?);
+    .context("daemon request timed out")?
+}
+
+fn output(response: &Response, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(response)?);
     }
-    if let Response::Error { message } = &response {
+    if let Response::Error { message } = response {
         bail!("{message}");
     }
-    if !cli.json {
-        display(&response);
+    if !json {
+        display(response);
     }
     Ok(())
 }

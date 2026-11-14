@@ -13,6 +13,33 @@ pub const PATH_CONFIG: u8 = 2;
 
 pub const EVENT_DENY_READ: u8 = 0;
 pub const EVENT_DENY_WRITE: u8 = 1;
+pub const EVENT_ALLOW_READ: u8 = 2;
+pub const EVENT_ALLOW_WRITE: u8 = 3;
+pub const EVENT_PATH_TRUNCATED: u8 = 1;
+pub const PATH_ERROR: u8 = 3;
+pub const MAX_ANCESTRY: usize = 64;
+pub const MAX_PATH_RULES: usize = 2048;
+pub const MAX_INODES: usize = 65536;
+pub const MAX_REGISTRATIONS: usize = 2048;
+pub const POLICY_LOG_ACCESS: u32 = 1;
+/// This prefix contains a credential root. Structural mutations of the prefix
+/// itself require credential-write permission; ordinary config descendants do not.
+pub const RULE_ANCESTOR: u8 = 4;
+pub const MAY_EXEC: u32 = 1;
+pub const MAY_WRITE: u32 = 2;
+pub const MAY_READ: u32 = 4;
+pub const MAY_APPEND: u32 = 8;
+
+/// Shared permission semantics, exercised in userspace tests as well as BPF.
+pub const fn required_access(kind: u8, mask: u32) -> u32 {
+    let writing = mask & (MAY_WRITE | MAY_APPEND) != 0;
+    match kind {
+        PATH_CREDENTIAL if writing => ACCESS_BOTH,
+        PATH_CREDENTIAL => ACCESS_READ,
+        PATH_CONFIG if writing => ACCESS_CONFIG,
+        _ => 0,
+    }
+}
 
 /// File access mode flags (from linux/fcntl.h).
 pub const O_ACCMODE: u32 = 0x0003;
@@ -41,13 +68,67 @@ pub const FORK_CHILD_PID_OFFSET: usize = 20;
 pub const FORK_CHILD_PID_SIZE: usize = 4;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrustEntry {
     pub uid: u32,
     pub access: u32,
     pub path: [u8; MAX_PATH_LEN],
     pub entry_type: u8,
+    pub _pad: [u8; 7],
+    pub version: FileVersion,
     pub hash: [u8; HASH_LEN],
+    pub epoch: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileVersion {
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub ctime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_nsec: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrustKey {
+    pub file: PathKey,
+    pub uid: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PathRuleKey {
+    pub anchor: PathKey,
+    /// NUL-padded, relative prefix from an immutable directory anchor.
+    pub path: [u8; MAX_PATH_LEN],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathAnchor {
+    pub path: [u8; MAX_PATH_LEN],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProcessIdentity {
+    pub script: PathKey,
+    pub executable: PathKey,
+    pub version: FileVersion,
+    pub start_time: u64,
+    pub epoch: u64,
+    pub path: [u8; MAX_PATH_LEN],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PolicyState {
+    pub generation: u64,
+    pub ready: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -79,14 +160,18 @@ pub struct DenyEvent {
     pub event_type: u8,
     /// Explicit padding to ensure deterministic layout.
     /// Prevents uninitialized memory leaks in the ring buffer.
-    pub _pad: [u8; 3],
+    pub flags: u8,
+    pub hook: u8,
+    pub _pad: u8,
     pub timestamp: u64,
     pub comm: [u8; MAX_COMM_LEN],
     pub path: [u8; MAX_PATH_LEN],
+    pub script: [u8; MAX_PATH_LEN],
+    pub file: PathKey,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathKey {
     pub device: u64,
     pub inode: u64,
@@ -103,3 +188,37 @@ unsafe impl aya::Pod for FdInfo {}
 unsafe impl aya::Pod for DenyEvent {}
 #[cfg(feature = "aya")]
 unsafe impl aya::Pod for PathKey {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for FileVersion {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for TrustKey {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for PathRuleKey {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for PathAnchor {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for ProcessIdentity {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for PolicyState {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_matrix() {
+        assert_eq!(required_access(PATH_CREDENTIAL, MAY_READ), ACCESS_READ);
+        assert_eq!(required_access(PATH_CREDENTIAL, MAY_WRITE), ACCESS_BOTH);
+        assert_eq!(required_access(PATH_CONFIG, MAY_READ), 0);
+        assert_eq!(required_access(PATH_CONFIG, MAY_WRITE), ACCESS_CONFIG);
+        assert_eq!(
+            required_access(PATH_CONFIG, MAY_READ | MAY_WRITE),
+            ACCESS_CONFIG
+        );
+        assert_eq!(ACCESS_READ & ACCESS_BOTH, ACCESS_READ);
+        assert_ne!(
+            ACCESS_READ & required_access(PATH_CREDENTIAL, MAY_WRITE),
+            ACCESS_BOTH
+        );
+    }
+}

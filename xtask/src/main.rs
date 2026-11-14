@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use cargo_metadata::{Artifact, CompilerMessage, Message, Target};
+use object::{Object, ObjectSymbol};
 
 /// Verify that required tools are installed before attempting the eBPF build.
 fn check_prerequisites() -> Result<()> {
@@ -182,6 +183,20 @@ fn build_ebpf() -> Result<()> {
     stderr.join().map_err(std::panic::resume_unwind)?;
 
     for (name, binary) in &executables {
+        let bytes = fs::read(binary)?;
+        let object =
+            object::File::parse(bytes.as_slice()).context("eBPF artifact is not valid ELF")?;
+        let unresolved: Vec<_> = object
+            .symbols()
+            .filter(|symbol| symbol.is_undefined())
+            .filter_map(|symbol| symbol.name().ok())
+            .filter(|name| name.starts_with("shim_") || name.starts_with("bpf_"))
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(anyhow!(
+                "eBPF artifact contains unlinked functions {unresolved:?}; C shims must be linked as bitcode"
+            ));
+        }
         let dst = out_dir.join(format!("{name}.bpf.o"));
         fs::copy(binary, &dst).with_context(|| format!("failed to copy {binary:?} to {dst:?}"))?;
         println!("  {name} -> {}", dst.display());

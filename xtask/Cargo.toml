@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.102"
 cargo_metadata = "0.23.1"
+object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "std"] }

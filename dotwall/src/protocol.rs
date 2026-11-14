@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const DEFAULT_SOCKET: &str = "/run/dotwall.sock";
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -60,7 +60,7 @@ pub struct Registration {
     pub hash: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Register {
@@ -72,6 +72,7 @@ pub enum Request {
     },
     Unregister {
         path: PathBuf,
+        uid: Option<u32>,
     },
     List,
     Query {
@@ -112,8 +113,16 @@ pub struct EventRecord {
     pub uid: u32,
     pub operation: String,
     pub comm: String,
-    /// The current eBPF ABI reports the executable/script, not the target file.
+    /// Protected target pathname, with truncation explicitly indicated below.
     pub path: PathBuf,
+    pub script: PathBuf,
+    pub allowed: bool,
+    pub path_truncated: bool,
+    pub hook: String,
+    pub device: u64,
+    pub inode: u64,
+    pub boot_id: String,
+    pub observed_unix_ns: u64,
     pub timestamp_ns: u64,
     pub ancestor: Option<PathBuf>,
 }
@@ -208,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_version_and_invalid_access() {
         for payload in [
-            r#"{"version":2,"message":{"command":"list"}}"#,
+            r#"{"version":3,"message":{"command":"list"}}"#,
             r#"{"version":1,"message":{"command":"register","path":"/bin/cat","uid":0,"access":"write","entry_type":null,"hash":null}}"#,
         ] {
             let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();

@@ -4,531 +4,780 @@
 mod co_re;
 
 use aya_ebpf::{
-    EbpfContext,
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
         bpf_probe_read_kernel_str_bytes,
     },
     macros::{lsm, map, tracepoint},
-    maps::{HashMap, LruHashMap, RingBuf},
-    programs::LsmContext,
+    maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
+    programs::{LsmContext, TracePointContext},
 };
-use co_re::task_struct;
-use dotwall_common::{
-    ACCESS_BOTH, ACCESS_CONFIG, ACCESS_READ, DenyEvent, EVENT_DENY_READ, EVENT_DENY_WRITE,
-    EXEC_FILENAME_OFFSET, EXIT_GROUP_DEAD_OFFSET, FORK_CHILD_PID_OFFSET, FdInfo, MAX_COMM_LEN,
-    MAX_PATH_LEN, O_ACCMODE, O_RDONLY, PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED, PathKey,
-    TrustEntry,
-};
+use co_re::{bindings::*, file_dentry, file_id, file_version};
+use dotwall_common::*;
 
-/// Linux EACCES error code, used to deny file access from LSM hooks.
-const EACCES: i32 = 13;
+const EACCES: i32 = -13;
 
-// Kernel-compatibility note: dotwall targets **recent kernels only
-// (v6.16+)**.
-//
-// - The tracepoint programs below depend on the v6.16+ layouts of
-//   `sched_process_{exec,fork,exit}` (see the docs on each program).
-// - The LSM hooks receive each hook's declared arguments followed by a
-//   trailing phony `retval: i32` argument carrying the return value of the
-//   previous LSM program on this hook (0 when we run first).  This is the
-//   convention documented by aya and honored by the kernel's BPF LSM
-//   attachment points.
-// - `security_file_open` declares a single `struct file *` argument (the
-//   old pre-2020s `const struct cred *` second parameter is long gone),
-//   so `arg(0)` is the file and `arg(1)` is the previous-LSM retval.
+#[unsafe(link_section = "license")]
+#[unsafe(no_mangle)]
+static LICENSE: [u8; 4] = *b"GPL\0";
 
-// SAFETY: the extern block declares a kernel BPF helper by symbol name.
-// Edition 2024 requires extern blocks to be marked unsafe.
-unsafe extern "C" {
-    /// Returns a pointer to the current `task_struct` (BPF helper #35).
-    fn bpf_get_current_task() -> u64;
+#[inline(always)]
+fn argument<T>(ctx: &LsmContext, index: usize) -> *mut T {
+    unsafe { ctx.arg::<*const T>(index) as *mut T }
 }
 
+#[map(name = "trust_db")]
+static TRUST_DB: HashMap<TrustKey, TrustEntry> =
+    HashMap::with_max_entries(MAX_REGISTRATIONS as u32, 0);
+#[map(name = "path_rules")]
+static PATH_RULES: HashMap<PathRuleKey, u8> = HashMap::with_max_entries(MAX_PATH_RULES as u32, 0);
+#[map(name = "path_anchors")]
+static PATH_ANCHORS: HashMap<PathKey, PathAnchor> =
+    HashMap::with_max_entries(MAX_PATH_RULES as u32, 0);
+// Positive alias identities only. Never LRU: eviction must not expose hardlinks.
+#[map(name = "path_cache")]
+static PATH_CACHE: HashMap<PathKey, u8> = HashMap::with_max_entries(MAX_INODES as u32, 0);
+#[map(name = "interpreters")]
+static INTERPRETERS: HashMap<PathKey, FileVersion> = HashMap::with_max_entries(256, 0);
+#[map(name = "file_epochs")]
+static FILE_EPOCHS: HashMap<PathKey, u64> = HashMap::with_max_entries(MAX_REGISTRATIONS as u32, 0);
+#[map(name = "pid_to_script")]
+static PID_TO_SCRIPT: LruHashMap<u32, ProcessIdentity> = LruHashMap::with_max_entries(8192, 0);
+#[map(name = "pending_exec")]
+static PENDING_EXEC: LruHashMap<u64, ProcessIdentity> = LruHashMap::with_max_entries(8192, 0);
+static EMPTY_PROCESS: ProcessIdentity = ProcessIdentity {
+    script: PathKey {
+        device: 0,
+        inode: 0,
+    },
+    executable: PathKey {
+        device: 0,
+        inode: 0,
+    },
+    version: FileVersion {
+        size: 0,
+        mtime_sec: 0,
+        ctime_sec: 0,
+        mtime_nsec: 0,
+        ctime_nsec: 0,
+    },
+    start_time: 0,
+    epoch: 0,
+    path: [0; MAX_PATH_LEN],
+};
+#[map(name = "policy_state")]
+static POLICY: Array<PolicyState> = Array::with_max_entries(1, 0);
+#[map(name = "deny_events")]
+static EVENTS: RingBuf = RingBuf::with_byte_size(1 << 22, 0);
+#[map(name = "dropped_events")]
+static DROPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+#[repr(C)]
+struct Node {
+    id: PathKey,
+    name: [u8; MAX_PATH_LEN],
+}
+#[repr(C)]
+struct Scratch {
+    nodes: [Node; MAX_ANCESTRY],
+    query: PathRuleKey,
+    target: [u8; MAX_PATH_LEN],
+    flags: u8,
+    // Lets the verifier bound variable destination offsets independently from
+    // variable copy lengths. Runtime copies are still limited to target[0..256].
+    _tail: [u8; MAX_PATH_LEN],
+}
+#[map(name = "scratch")]
+static SCRATCH: PerCpuArray<Scratch> = PerCpuArray::with_max_entries(1, 0);
+
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // eBPF verifier allows bounded loops; if we panic, the kernel will
-    // terminate execution at its BPF instruction limit.
+fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-// --- Helpers ---
-
-/// Extract the TGID (userspace PID) from the value returned by
-/// `bpf_get_current_pid_tgid()`.
-///
-/// Layout: `(tgid << 32) | tid`
-///   - Upper 32 bits = TGID (process group leader, i.e. userspace "PID")
-///   - Lower 32 bits = TID (kernel thread ID)
 #[inline(always)]
-fn tgid_from_pid_tgid(pid_tgid: u64) -> u32 {
-    (pid_tgid >> 32) as u32
+fn uid() -> u32 {
+    bpf_get_current_uid_gid() as u32
+}
+#[inline(always)]
+fn pid() -> u32 {
+    (bpf_get_current_pid_tgid() >> 32) as u32
 }
 
-/// Extract the UID from the value returned by `bpf_get_current_uid_gid()`.
-///
-/// Layout: `(gid << 32) | uid`
 #[inline(always)]
-fn uid_from_uid_gid(uid_gid: u64) -> u32 {
-    (uid_gid & 0xFFFF_FFFF) as u32
+fn stronger(old: u8, new: u8) -> u8 {
+    if old == PATH_CREDENTIAL || new == PATH_CREDENTIAL {
+        PATH_CREDENTIAL
+    } else if old == PATH_CONFIG || new == PATH_CONFIG {
+        PATH_CONFIG
+    } else {
+        PATH_NOT_PROTECTED
+    }
 }
 
-// --- BPF Maps ---
-
-/// Trust database: maps a canonical script path to its trust entry.
-/// Key: [u8; MAX_PATH_LEN] — full path of the trusted binary/script.
-#[map(name = "trust_db")]
-pub static TRUST_DB: HashMap<[u8; MAX_PATH_LEN], TrustEntry> =
-    HashMap::<[u8; MAX_PATH_LEN], TrustEntry>::with_max_entries(2048, 0);
-
-/// Tracks which script each PID last exec'd (LRU evicts stale PIDs).
-/// Key: tgid (PID), Value: path of the executable.
-#[map(name = "pid_to_script")]
-pub static PID_TO_SCRIPT: LruHashMap<u32, [u8; MAX_PATH_LEN]> =
-    LruHashMap::<u32, [u8; MAX_PATH_LEN]>::with_max_entries(8192, 0);
-
-/// Ring buffer for deny events consumed by the userspace daemon.
-/// Lossy by design — if full, new events are silently dropped.
-#[map(name = "deny_events")]
-pub static DENY_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
-
-/// Cache mapping (device, inode) -> path classification.
-/// Populated by userspace; LRU eviction means protected entries may
-/// temporarily fall back to PATH_NOT_PROTECTED (fail-open) under pressure.
-#[map(name = "path_cache")]
-pub static PATH_CACHE: LruHashMap<PathKey, u8> =
-    LruHashMap::<PathKey, u8>::with_max_entries(8192, 0);
-
-/// File descriptor tracker: records which process opened which protected file.
-/// Key: PathKey (device, inode) — identifies the file object.
-/// Value: FdInfo with original opener's trust level and tgid.
-///
-/// Used to detect fd inheritance attacks (Section 9.2 of design doc):
-/// a trusted process opens a file, forks an untrusted child, and the child
-/// reads through the inherited fd.  The LSM hook checks whether the current
-/// process matches the original opener.
-///
-/// Populated by security_file_open when a trusted process opens a protected file.
-/// NOTE: Fork-based fd inheritance does NOT trigger file_open and requires
-/// read/write tracepoints for full detection (future work).
-#[map(name = "fd_tracker")]
-pub static FD_TRACKER: HashMap<PathKey, FdInfo> =
-    HashMap::<PathKey, FdInfo>::with_max_entries(4096, 0);
-
-// --- Event Emission ---
-
-/// Emit a deny event into the ring buffer.
-///
-/// Accepts pre-computed `tgid` and `uid` to avoid redundant BPF helper calls
-/// in the hot path.  `path` should be the script path for audit context.
-/// When the script path is genuinely unknown (e.g. PID_TO_SCRIPT miss) a
-/// zeroed buffer is used with the understanding that audit value is reduced.
-fn emit_deny_event(tgid: u32, uid: u32, path: &[u8; MAX_PATH_LEN], event_type: u8) {
-    let comm = match bpf_get_current_comm() {
-        Ok(c) => c,
-        Err(_) => [0u8; MAX_COMM_LEN],
+/// Walk VFS dentries, not user-supplied strings. At each immutable anchor, test
+/// every descendant prefix. New files/directories and replacement root inodes
+/// therefore need no asynchronous classification. Mount aliases share inodes.
+#[inline(never)]
+fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8 {
+    scratch.target = [0; MAX_PATH_LEN];
+    scratch.flags = 0;
+    let initial = if dentry.is_null() {
+        None
+    } else {
+        unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
     };
+    let mut kind = initial
+        .and_then(|id| unsafe { PATH_CACHE.get(&id).copied() })
+        .unwrap_or(PATH_NOT_PROTECTED);
+    let mut finished = false;
+    let mut ancestor_write = false;
+    for depth in 0..MAX_ANCESTRY {
+        if dentry.is_null() {
+            return PATH_ERROR;
+        }
+        let node = &mut scratch.nodes[depth];
+        node.id = unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }.unwrap_or_default();
+        node.name = [0; MAX_PATH_LEN];
+        let length = unsafe { shim_dentry_name_len(dentry) } as usize;
+        if length >= MAX_PATH_LEN {
+            return PATH_ERROR;
+        }
+        let name = unsafe { shim_dentry_name(dentry) };
+        if name.is_null()
+            || unsafe { bpf_probe_read_kernel_str_bytes(name, &mut node.name) }.is_err()
+        {
+            return PATH_ERROR;
+        }
+        if let Some(anchor) = unsafe { PATH_ANCHORS.get(&node.id) } {
+            scratch.query.anchor = node.id;
+            scratch.query.path = [0; MAX_PATH_LEN];
+            let mut used = 0;
+            for step in 0..MAX_ANCESTRY {
+                if step >= depth {
+                    break;
+                }
+                let index = depth - step - 1;
+                if index >= MAX_ANCESTRY {
+                    return PATH_ERROR;
+                }
+                if step > 0 {
+                    if used >= MAX_PATH_LEN - 1 {
+                        break;
+                    }
+                    scratch.query.path[used] = b'/';
+                    used += 1;
+                }
+                let remaining = MAX_PATH_LEN - used;
+                let copied = unsafe {
+                    aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
+                        scratch.query.path.as_mut_ptr().add(used).cast(),
+                        remaining as u32,
+                        scratch.nodes[index].name.as_ptr().cast(),
+                    )
+                };
+                if copied <= 0 {
+                    return PATH_ERROR;
+                }
+                if copied as usize >= remaining {
+                    break;
+                }
+                used += copied as usize - 1;
+                if let Some(class) = unsafe { PATH_RULES.get(&scratch.query) } {
+                    if writing && step + 1 == depth && class & RULE_ANCESTOR != 0 {
+                        ancestor_write = true;
+                    }
+                    kind = stronger(kind, class & 3);
+                }
+            }
+            // The anchor's canonical prefix also gives audit records a pathname
+            // on mounted filesystems. Enforcement itself remains inode-relative.
+            scratch.target = [0; MAX_PATH_LEN];
+            let copied = unsafe {
+                aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
+                    scratch.target.as_mut_ptr().cast(),
+                    MAX_PATH_LEN as u32,
+                    anchor.path.as_ptr().cast(),
+                )
+            };
+            if copied <= 0 {
+                return PATH_ERROR;
+            }
+            let mut pos = (copied as usize - 1).min(MAX_PATH_LEN - 1);
+            if pos > 0 && scratch.target[pos - 1] == b'/' {
+                pos -= 1;
+            }
+            for step in 0..MAX_ANCESTRY {
+                if step >= depth {
+                    break;
+                }
+                let index = depth - step - 1;
+                if index >= MAX_ANCESTRY {
+                    return PATH_ERROR;
+                }
+                if pos < MAX_PATH_LEN - 1 {
+                    scratch.target[pos] = b'/';
+                    pos += 1;
+                }
+                if pos >= MAX_PATH_LEN - 1 {
+                    scratch.flags |= EVENT_PATH_TRUNCATED;
+                    break;
+                }
+                let remaining = MAX_PATH_LEN - pos;
+                let copied = unsafe {
+                    aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
+                        scratch.target.as_mut_ptr().add(pos).cast(),
+                        remaining as u32,
+                        scratch.nodes[index].name.as_ptr().cast(),
+                    )
+                };
+                if copied <= 0 {
+                    scratch.flags |= EVENT_PATH_TRUNCATED;
+                    break;
+                }
+                if copied as usize >= remaining {
+                    scratch.flags |= EVENT_PATH_TRUNCATED;
+                    break;
+                }
+                pos += copied as usize - 1;
+            }
+        }
+        let parent = unsafe { shim_dentry_d_parent(dentry) };
+        if parent == dentry {
+            finished = true;
+            break;
+        }
+        dentry = parent;
+    }
+    if !finished {
+        return PATH_ERROR;
+    }
+    if kind != PATH_NOT_PROTECTED {
+        if let Some(id) = initial {
+            if PATH_CACHE.insert(&id, &kind, 0).is_err() {
+                return PATH_ERROR;
+            }
+        }
+    }
+    if scratch.target[0] == 0 && kind != PATH_NOT_PROTECTED {
+        scratch.flags |= EVENT_PATH_TRUNCATED;
+    }
+    if ancestor_write {
+        PATH_CREDENTIAL
+    } else {
+        kind
+    }
+}
 
-    // SAFETY: bpf_get_current_task returns a raw pointer to the current
-    // task_struct.  CO-RE reads are guarded by null + field-existence checks.
-    let ppid = unsafe {
-        let task_ptr = bpf_get_current_task();
-        if task_ptr != 0 {
-            let task = task_struct::new(task_ptr as *const _);
-            task.parent_tgid().unwrap_or(0)
+/// Every write/metadata mutation invalidates active script grants before the
+/// operation can proceed. A new explicit registration/reload is needed afterward.
+#[inline(always)]
+fn revoke(id: Option<PathKey>) {
+    if let Some(id) = id {
+        if unsafe { FILE_EPOCHS.get(&id) }.is_some() {
+            let _ = FILE_EPOCHS.insert(&id, &0, 0);
+        }
+    }
+}
+
+#[inline(never)]
+fn permitted(required: u32) -> bool {
+    let task = co_re::current_task();
+    let executable = co_re::executable(task);
+    let Some(id) = file_id(executable) else {
+        return false;
+    };
+    let Some(version) = file_version(executable) else {
+        return false;
+    };
+    if let Some(expected) = unsafe { INTERPRETERS.get(&id) } {
+        if version != *expected {
+            return false;
+        }
+        let Some(process) = (unsafe { PID_TO_SCRIPT.get(&pid()) }) else {
+            return false;
+        };
+        if process.executable != id || process.start_time != co_re::start_time(task) {
+            return false;
+        }
+        let key = TrustKey {
+            file: process.script,
+            uid: uid(),
+            _pad: 0,
+        };
+        let Some(entry) = (unsafe { TRUST_DB.get(&key) }) else {
+            return false;
+        };
+        let epoch = unsafe { FILE_EPOCHS.get(&key.file) }.copied().unwrap_or(0);
+        entry.entry_type == TYPE_SCRIPT
+            && entry.version == process.version
+            && entry.epoch == process.epoch
+            && epoch != 0
+            && epoch == process.epoch
+            && entry.access & required == required
+    } else {
+        let key = TrustKey {
+            file: id,
+            uid: uid(),
+            _pad: 0,
+        };
+        let Some(entry) = (unsafe { TRUST_DB.get(&key) }) else {
+            return false;
+        };
+        entry.entry_type == TYPE_BINARY
+            && entry.version == version
+            && unsafe { FILE_EPOCHS.get(&key.file) }.copied() == Some(entry.epoch)
+            && entry.access & required == required
+    }
+}
+
+#[inline(never)]
+fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
+    if let Some(mut record) = EVENTS.reserve::<DenyEvent>(0) {
+        let task = co_re::current_task();
+        let event = record.as_mut_ptr();
+        // SAFETY: reserved ring memory is exclusive until submit; every byte is initialized.
+        unsafe {
+            (*event).pid = pid();
+            (*event).ppid = co_re::ppid(task);
+            (*event).uid = uid();
+            let writing = mask & (MAY_WRITE | MAY_APPEND) != 0;
+            (*event).event_type = match (allowed, writing) {
+                (false, false) => EVENT_DENY_READ,
+                (false, true) => EVENT_DENY_WRITE,
+                (true, false) => EVENT_ALLOW_READ,
+                (true, true) => EVENT_ALLOW_WRITE,
+            };
+            (*event).flags = scratch.flags;
+            (*event).hook = hook;
+            (*event)._pad = 0;
+            (*event).timestamp = bpf_ktime_get_ns();
+            (*event).comm = bpf_get_current_comm().unwrap_or([0; MAX_COMM_LEN]);
+            (*event).path = scratch.target;
+            (*event).script = [0; MAX_PATH_LEN];
+            (*event).file = id;
+            let exe = co_re::executable(task);
+            if let Some(exe_id) = file_id(exe) {
+                if INTERPRETERS.get(&exe_id).is_some() {
+                    if let Some(process) = PID_TO_SCRIPT.get(&pid()) {
+                        if process.executable == exe_id
+                            && process.start_time == co_re::start_time(task)
+                        {
+                            (*event).script = process.path;
+                        }
+                    }
+                } else if let Some(entry) = TRUST_DB.get(&TrustKey {
+                    file: exe_id,
+                    uid: uid(),
+                    _pad: 0,
+                }) {
+                    (*event).script = entry.path;
+                }
+            }
+        }
+        record.submit(0);
+    } else if let Some(count) = DROPPED.get_ptr_mut(0) {
+        unsafe {
+            *count = (*count).wrapping_add(1);
+        }
+    }
+}
+
+#[inline(never)]
+fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: bool) -> i32 {
+    let writing = mask & (MAY_WRITE | MAY_APPEND) != 0;
+    // Metadata setters invalidate in their successful post hooks, rather than
+    // letting failed chmod/xattr attempts revoke an unrelated trusted binary.
+    let revocable = hook < 13 || hook == 18 || hook == 19;
+    if uid() == 0 {
+        if writing && revocable {
+            revoke(if dentry.is_null() {
+                None
+            } else {
+                unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
+            });
+        }
+        return 0;
+    }
+    let Some(state) = POLICY.get(0) else {
+        return EACCES;
+    };
+    if state.ready == 0 {
+        return EACCES;
+    }
+    let generation = state.generation;
+    let log_access = state.flags & POLICY_LOG_ACCESS != 0;
+    let Some(scratch) = SCRATCH.get_ptr_mut(0) else {
+        return EACCES;
+    };
+    let scratch = unsafe { &mut *scratch };
+    let kind = classify(dentry, scratch, mask & (MAY_WRITE | MAY_APPEND) != 0);
+    let required = required_access(kind, mask);
+    let mut allowed = kind != PATH_ERROR && (required == 0 || permitted(required));
+    if POLICY
+        .get(0)
+        .is_none_or(|state| state.ready == 0 || state.generation != generation)
+    {
+        allowed = false;
+    }
+    if allowed && writing && revocable {
+        revoke(if dentry.is_null() {
+            None
         } else {
+            unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
+        });
+    }
+    if kind != PATH_NOT_PROTECTED && (!allowed || log_access) {
+        // bpf_d_path is allowed for file_open/ioctl/receive/mmap LSM hooks only.
+        if pathname && !file.is_null() {
+            let length = unsafe {
+                shim_file_path(
+                    file,
+                    scratch.target.as_mut_ptr().cast(),
+                    MAX_PATH_LEN as u32,
+                )
+            };
+            if length < 0 {
+                scratch.flags |= EVENT_PATH_TRUNCATED;
+            }
+        }
+        let id = file_id(file)
+            .or_else(|| {
+                if dentry.is_null() {
+                    None
+                } else {
+                    unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
+                }
+            })
+            .unwrap_or_default();
+        report(scratch, id, mask, hook, allowed);
+    }
+    if allowed { 0 } else { EACCES }
+}
+
+#[inline(always)]
+fn open_mask(file: *mut file) -> u32 {
+    if file.is_null() {
+        return MAY_READ;
+    }
+    let flags = unsafe { shim_file_f_flags(file) };
+    match flags & O_ACCMODE {
+        O_WRONLY => MAY_WRITE,
+        O_RDWR => MAY_READ | MAY_WRITE,
+        _ => MAY_READ,
+    }
+}
+
+#[lsm]
+pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(1) };
+    if prior != 0 {
+        return prior;
+    }
+    let file = argument::<file>(&ctx, 0);
+    enforce(file_dentry(file), file, open_mask(file), 0, true)
+}
+#[lsm]
+pub fn dotwall_file_permission(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(2) };
+    if prior != 0 {
+        return prior;
+    }
+    let file = argument::<file>(&ctx, 0);
+    let mask: u32 = unsafe { ctx.arg(1) };
+    enforce(file_dentry(file), file, mask, 1, false)
+}
+#[lsm]
+pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(3) };
+    if prior != 0 {
+        return prior;
+    }
+    let file = argument::<file>(&ctx, 0);
+    enforce(file_dentry(file), file, MAY_WRITE, 2, true)
+}
+#[lsm]
+pub fn dotwall_file_receive(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(1) };
+    if prior != 0 {
+        return prior;
+    }
+    let file = argument::<file>(&ctx, 0);
+    enforce(file_dentry(file), file, open_mask(file), 3, true)
+}
+#[lsm]
+pub fn dotwall_mmap_file(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(4) };
+    if prior != 0 {
+        return prior;
+    }
+    let file = argument::<file>(&ctx, 0);
+    if file.is_null() {
+        return 0;
+    }
+    let prot: u64 = unsafe { ctx.arg(2) };
+    let flags: u64 = unsafe { ctx.arg(3) };
+    let mask = MAY_READ
+        | if prot & 2 != 0 && flags & 1 != 0 {
+            MAY_WRITE
+        } else {
+            0
+        };
+    enforce(file_dentry(file), file, mask, 4, true)
+}
+#[lsm]
+pub fn dotwall_file_mprotect(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(3) };
+    if prior != 0 {
+        return prior;
+    }
+    let vma = argument::<vm_area_struct>(&ctx, 0);
+    if vma.is_null() {
+        return 0;
+    }
+    let file = unsafe { shim_vm_area_struct_vm_file(vma) };
+    if file.is_null() {
+        return 0;
+    }
+    let prot: u64 = unsafe { ctx.arg(2) };
+    let flags = unsafe { shim_vm_area_struct_vm_flags(vma) };
+    let mask = MAY_READ
+        | if prot & 2 != 0 && flags & 8 != 0 {
+            MAY_WRITE
+        } else {
+            0
+        };
+    enforce(file_dentry(file), file, mask, 5, false)
+}
+#[lsm]
+pub fn dotwall_file_truncate(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(1) };
+    if prior != 0 {
+        return prior;
+    }
+    let file = argument::<file>(&ctx, 0);
+    enforce(file_dentry(file), file, MAY_WRITE, 6, false)
+}
+
+macro_rules! mutation {
+    ($name:ident, $argument:expr, $retval:expr, $hook:expr) => {
+        #[lsm]
+        pub fn $name(ctx: LsmContext) -> i32 {
+            let prior: i32 = unsafe { ctx.arg($retval) };
+            if prior != 0 {
+                return prior;
+            }
+            enforce(
+                argument::<dentry>(&ctx, $argument),
+                core::ptr::null_mut(),
+                MAY_WRITE,
+                $hook,
+                false,
+            )
+        }
+    };
+}
+mutation!(dotwall_inode_create, 1, 3, 7);
+mutation!(dotwall_inode_mkdir, 1, 3, 8);
+mutation!(dotwall_inode_unlink, 1, 2, 9);
+mutation!(dotwall_inode_rmdir, 1, 2, 10);
+mutation!(dotwall_inode_symlink, 1, 3, 11);
+mutation!(dotwall_inode_mknod, 1, 4, 12);
+mutation!(dotwall_inode_setattr, 1, 3, 13);
+mutation!(dotwall_inode_setxattr, 1, 6, 14);
+mutation!(dotwall_inode_removexattr, 1, 3, 15);
+mutation!(dotwall_inode_set_acl, 1, 4, 16);
+mutation!(dotwall_inode_remove_acl, 1, 3, 17);
+
+macro_rules! post_mutation {
+    ($name:ident, $argument:expr) => {
+        #[lsm]
+        pub fn $name(ctx: LsmContext) -> i32 {
+            let dentry = argument::<dentry>(&ctx, $argument);
+            if !dentry.is_null() {
+                revoke(unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) });
+            }
             0
         }
     };
-
-    let event = DenyEvent {
-        pid: tgid,
-        ppid,
-        uid,
-        event_type,
-        _pad: [0u8; 3],
-        // SAFETY: bpf_ktime_get_ns is always available in BPF programs.
-        timestamp: unsafe { bpf_ktime_get_ns() },
-        comm,
-        path: *path,
-    };
-
-    // Ring buffer drops events when full — intentional lossy design.
-    if let Some(mut entry) = DENY_EVENTS.reserve::<DenyEvent>(0) {
-        entry.write(event);
-        entry.submit(0);
-    }
 }
+post_mutation!(dotwall_inode_post_setattr, 1);
+post_mutation!(dotwall_inode_post_setxattr, 0);
+post_mutation!(dotwall_inode_post_removexattr, 0);
+post_mutation!(dotwall_inode_post_set_acl, 1);
+post_mutation!(dotwall_inode_post_remove_acl, 1);
 
-// --- eBPF Programs ---
-
-/// LSM hook intercepting `file_open`.
-///
-/// BPF-side signature: `file @0`, previous-LSM `retval @1` (the hook declares
-/// only `struct file *`; the phony retval is always last for LSM probes).
-///
-/// Returns 0 (allow) or -EACCES (deny).
 #[lsm]
-pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
-    // SAFETY: arg(0) is `struct file *`, arg(1) is the return value from any
-    // prior LSM module on this hook.  If a previous LSM already denied the
-    // open, we respect that decision and don't override it.
-    let file_ptr: *const u8 = unsafe { ctx.arg(0) };
-    let prior_ret: i32 = unsafe { ctx.arg(1) };
-    if prior_ret != 0 {
-        return prior_ret;
+pub fn dotwall_inode_free(ctx: LsmContext) -> i32 {
+    let inode = argument::<inode>(&ctx, 0);
+    if let Some(id) = co_re::inode_id(inode) {
+        revoke(Some(id));
+        let _ = PATH_CACHE.remove(&id);
+        let _ = INTERPRETERS.remove(&id);
     }
-    if file_ptr.is_null() {
-        return 0;
-    }
-
-    let pid_tgid = bpf_get_current_pid_tgid();
-    let tgid = tgid_from_pid_tgid(pid_tgid);
-    let current_uid = uid_from_uid_gid(bpf_get_current_uid_gid());
-
-    // Step 1: Read file open flags to determine read vs write
-    let f = co_re::file::new(file_ptr as *const _);
-    let f_flags = unsafe { f.f_flags() }.unwrap_or(0);
-    let is_write = (f_flags & O_ACCMODE) != O_RDONLY;
-
-    // Step 2: Extract inode + device from the file using CO-RE
-    let (dev, ino) = unsafe { f.file_id() }.unwrap_or((0, 0));
-    if dev == 0 && ino == 0 {
-        return 0; // Can't identify file — fail-open
-    }
-
-    // Step 3: Check path_cache for classification
-    let path_key = PathKey {
-        device: dev,
-        inode: ino,
-    };
-    // SAFETY: PATH_CACHE.get returns a reference to map memory.  The value
-    // is a plain u8 so there is no aliasing concern.
-    let path_type = unsafe {
-        match PATH_CACHE.get(&path_key) {
-            Some(t) => *t,
-            None => {
-                // Cache miss — not yet classified by userspace.
-                // Fail-open until userspace populates the cache.
-                PATH_NOT_PROTECTED
-            }
-        }
-    };
-
-    if path_type == PATH_NOT_PROTECTED {
-        return 0;
-    }
-
-    // Step 4: Determine required access for this open operation
-    //
-    // Per design doc Section 6.2:
-    //   Credential paths: read AND write require explicit registration
-    //   Config paths: write-only protected (reads always allowed)
-    let (required_access, event_type) = match path_type {
-        PATH_CREDENTIAL => {
-            if is_write {
-                (ACCESS_BOTH, EVENT_DENY_WRITE)
-            } else {
-                (ACCESS_READ, EVENT_DENY_READ)
-            }
-        }
-        PATH_CONFIG => {
-            if is_write {
-                (ACCESS_CONFIG, EVENT_DENY_WRITE)
-            } else {
-                // Reads on config paths are always allowed
-                return 0;
-            }
-        }
-        _ => return 0,
-    };
-
-    // Step 5: Get the calling process's trust entry
-    // SAFETY: PID_TO_SCRIPT and TRUST_DB lookups return references to
-    // BPF map memory; we copy the small path/entry out immediately.
-    let script_path = unsafe {
-        match PID_TO_SCRIPT.get(&tgid) {
-            Some(p) => p,
-            None => {
-                // No script known for this PID — deny with zeroed path.
-                let empty = [0u8; MAX_PATH_LEN];
-                emit_deny_event(tgid, current_uid, &empty, event_type);
-                return -EACCES;
-            }
-        }
-    };
-
-    let trust_entry = unsafe {
-        match TRUST_DB.get(script_path) {
-            Some(e) => e,
-            None => {
-                // Script path is known but not in the trust DB.
-                emit_deny_event(tgid, current_uid, script_path, event_type);
-                return -EACCES;
-            }
-        }
-    };
-
-    // Step 5b: Verify the current UID matches the trust entry owner.
-    if trust_entry.uid != current_uid {
-        emit_deny_event(tgid, current_uid, script_path, event_type);
-        return -EACCES;
-    }
-
-    // Step 6: Check access based on required permission
-    if trust_entry.access & required_access != required_access {
-        emit_deny_event(tgid, current_uid, script_path, event_type);
-        return -EACCES;
-    }
-
-    // Step 7: Record this open in fd_tracker for inheritance detection.
-    // Uses PathKey (device, inode) to identify the file object.  The LSM
-    // hook fires on every open() including /proc/<pid>/fd/<N> accesses,
-    // so we can detect when a different process re-opens the same file.
-    //
-    // NOTE: Fork-based fd inheritance (child reads through parent's fd
-    // without re-opening) does NOT trigger file_open and is not caught
-    // here.  This is a known limitation — see design doc Section 9.2.
-    let fd_info = FdInfo {
-        path: *script_path,
-        access_level: trust_entry.access,
-        opener_tgid: tgid,
-        _reserved: 0,
-    };
-    let _ = FD_TRACKER.insert(&path_key, &fd_info, 0);
-
     0
 }
 
-/// LSM hook intercepting `file_ioctl`.
-///
-/// Prevents ioctl-based bypasses of file access controls.  Any ioctl
-/// on a protected file requires the same trust level as a read operation.
-///
-/// BPF-side signature: `file @0`, `cmd @1`, `arg @2`, previous-LSM
-/// `retval @3` (the phony trailing argument for LSM probes).
-///
-/// Returns 0 (allow) or -EACCES (deny).
 #[lsm]
-pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
-    let file_ptr: *const u8 = unsafe { ctx.arg(0) };
-    let prior_ret: i32 = unsafe { ctx.arg(3) };
-    if prior_ret != 0 {
-        return prior_ret;
+pub fn dotwall_inode_link(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(3) };
+    if prior != 0 {
+        return prior;
     }
-    if file_ptr.is_null() {
-        return 0;
+    let ret = enforce(
+        argument::<dentry>(&ctx, 0),
+        core::ptr::null_mut(),
+        MAY_WRITE,
+        18,
+        false,
+    );
+    if ret != 0 {
+        return ret;
     }
-
-    let pid_tgid = bpf_get_current_pid_tgid();
-    let tgid = tgid_from_pid_tgid(pid_tgid);
-    let current_uid = uid_from_uid_gid(bpf_get_current_uid_gid());
-
-    // NOTE: `cmd` (arg 1) and `arg` (arg 2) are intentionally not consulted —
-    // like the file_open hook, classification is (dev, ino)-based.
-    let f = co_re::file::new(file_ptr as *const _);
-    let (dev, ino) = unsafe { f.file_id() }.unwrap_or((0, 0));
-    if dev == 0 && ino == 0 {
-        return 0;
+    enforce(
+        argument::<dentry>(&ctx, 2),
+        core::ptr::null_mut(),
+        MAY_WRITE,
+        18,
+        false,
+    )
+}
+#[lsm]
+pub fn dotwall_inode_rename(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(4) };
+    if prior != 0 {
+        return prior;
     }
-
-    // Check path_cache for classification
-    let path_key = PathKey {
-        device: dev,
-        inode: ino,
-    };
-    let path_type = unsafe {
-        match PATH_CACHE.get(&path_key) {
-            Some(t) => *t,
-            None => PATH_NOT_PROTECTED,
-        }
-    };
-
-    if path_type == PATH_NOT_PROTECTED {
-        return 0;
+    let ret = enforce(
+        argument::<dentry>(&ctx, 1),
+        core::ptr::null_mut(),
+        MAY_WRITE,
+        19,
+        false,
+    );
+    if ret != 0 {
+        return ret;
     }
-
-    // Protected file — require trust.  Use EVENT_DENY_READ since ioctl
-    // on a protected file is an unauthorized access attempt regardless
-    // of the specific ioctl command.
-    let script_path = unsafe {
-        match PID_TO_SCRIPT.get(&tgid) {
-            Some(p) => p,
-            None => {
-                let empty = [0u8; MAX_PATH_LEN];
-                emit_deny_event(tgid, current_uid, &empty, EVENT_DENY_READ);
-                return -EACCES;
-            }
-        }
-    };
-
-    let trust_entry = unsafe {
-        match TRUST_DB.get(script_path) {
-            Some(e) => e,
-            None => {
-                emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
-                return -EACCES;
-            }
-        }
-    };
-
-    if trust_entry.uid != current_uid {
-        emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
-        return -EACCES;
-    }
-
-    // Config paths: ioctl only allowed if trust includes config access
-    // Credential paths: ioctl allowed if trust includes read access
-    let allowed = match path_type {
-        PATH_CREDENTIAL => trust_entry.access & ACCESS_READ != 0,
-        PATH_CONFIG => trust_entry.access & ACCESS_CONFIG != 0,
-        _ => false,
-    };
-
-    if !allowed {
-        emit_deny_event(tgid, current_uid, script_path, EVENT_DENY_READ);
-        return -EACCES;
-    }
-
-    0
+    enforce(
+        argument::<dentry>(&ctx, 3),
+        core::ptr::null_mut(),
+        MAY_WRITE,
+        19,
+        false,
+    )
 }
 
-/// Tracepoint on `sched_process_exec` to track which binary each PID runs.
-///
-/// The filename is stored in `PID_TO_SCRIPT` so the LSM hook can look up
-/// the trust entry for the currently-executing binary.
-#[tracepoint(name = "sched_process_exec", category = "sched")]
-pub fn trace_exec(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
-    let tgid = tgid_from_pid_tgid(bpf_get_current_pid_tgid());
-
-    // The sched_process_exec tracepoint exposes the exec filename as a
-    // `__data_loc` field, declared *first* in the entry (before `pid` and
-    // `old_pid`), right after the common header:
-    //
-    //   u32 __data_loc filename;  // offset 8 (bits [15:0] = offset from the
-    //                             //   start of the trace record, bits
-    //                             //   [31:16] = length incl. NUL)
-    //   pid_t pid;                // offset 12
-    //   pid_t old_pid;            // offset 16
-    // SAFETY: read_at reads from the raw tracepoint data; offset 8 holds the
-    // `__data_loc` descriptor for `filename`.
-    let data_loc: u32 = unsafe { ctx.read_at(EXEC_FILENAME_OFFSET).unwrap_or(0) };
-    let str_off = (data_loc & 0xFFFF) as usize;
-
-    if str_off == 0 {
-        return 0;
+/// Hash the actual kernel-opened executable, not argv or a userspace path. IMA
+/// must supply SHA256 (enum hash_algo = 4); missing/other hashes fail closed.
+#[inline(never)]
+fn save_pending(task_key: u64, id: PathKey, entry: &TrustEntry) -> i32 {
+    if PENDING_EXEC.insert(&task_key, &EMPTY_PROCESS, 0).is_err() {
+        return EACCES;
     }
-
-    // SAFETY: as_ptr() returns the base of the tracepoint data region.
-    // Adding str_off stays within the per-event data because __data_loc
-    // encodes an offset validated by the kernel.
-    let base = ctx.as_ptr() as *const u8;
-    if base.is_null() {
-        return 0;
-    }
-    let filename_ptr = unsafe { base.add(str_off) };
-
-    let mut filename = [0u8; MAX_PATH_LEN];
-    // SAFETY: bpf_probe_read_kernel_str_bytes reads from kernel memory at
-    // the tracepoint-reported offset into the per-event data.
+    let Some(pending) = PENDING_EXEC.get_ptr_mut(&task_key) else {
+        return EACCES;
+    };
     unsafe {
-        if bpf_probe_read_kernel_str_bytes(filename_ptr, &mut filename).is_err() {
-            return 0;
+        (*pending).script = id;
+        (*pending).version = entry.version;
+        (*pending).epoch = entry.epoch;
+        (*pending).path = entry.path;
+    }
+    0
+}
+
+#[lsm(sleepable)]
+pub fn dotwall_bprm_check(ctx: LsmContext) -> i32 {
+    let prior: i32 = unsafe { ctx.arg(1) };
+    if prior != 0 {
+        return prior;
+    }
+    let bprm = argument::<linux_binprm>(&ctx, 0);
+    if bprm.is_null() {
+        return EACCES;
+    }
+    let task = co_re::current_task();
+    let task_key = task as u64;
+    let first = unsafe { shim_linux_binprm_filename(bprm) == shim_linux_binprm_interp(bprm) };
+    if first {
+        let _ = PENDING_EXEC.remove(&task_key);
+    }
+    let file = unsafe { shim_linux_binprm_file(bprm) };
+    let Some(id) = file_id(file) else {
+        return 0;
+    };
+    let key = TrustKey {
+        file: id,
+        uid: uid(),
+        _pad: 0,
+    };
+    let Some(entry) = (unsafe { TRUST_DB.get(&key) }) else {
+        return 0;
+    };
+    if file_version(file) != Some(entry.version) {
+        return EACCES;
+    }
+    if unsafe { FILE_EPOCHS.get(&id) }.copied() != Some(entry.epoch) {
+        return EACCES;
+    }
+    let mut has_hash = false;
+    for byte in entry.hash {
+        if byte != 0 {
+            has_hash = true;
         }
     }
-
-    let _ = PID_TO_SCRIPT.insert(&tgid, &filename, 0);
-
+    if has_hash {
+        let expected = entry.hash;
+        let mut digest = [0; HASH_LEN];
+        if unsafe { shim_bprm_hash(bprm, digest.as_mut_ptr().cast()) } != 4 || digest != expected {
+            return EACCES;
+        }
+    }
+    if first
+        && entry.entry_type == TYPE_SCRIPT
+        && unsafe { shim_bprm_magic(bprm) } == u16::from_ne_bytes(*b"#!")
+    {
+        return save_pending(task_key, id, entry);
+    }
     0
 }
 
-/// Tracepoint on `sched_process_exit` to clean up PID tracking.
-///
-/// This tracepoint fires once per exiting *task*, not once per process — all
-/// threads of a multithreaded process pass through it, and they all share the
-/// same TGID.  A multithreaded process whose first worker thread exits would
-/// otherwise lose its trust association while still running, so we only
-/// remove the entry when the tracepoint's `group_dead` flag is set (true
-/// exactly when the exiting task is the last live thread of its process, as
-/// computed by `do_exit` via `atomic_dec_and_test(&tsk->signal->live)`).
-///
-/// The process TGID is read from `bpf_get_current_pid_tgid()` rather than the
-/// tracepoint's `pid` field: the last exiting thread may be a non-leader
-/// (e.g. the leader already exited and a worker thread lingers), whose `pid`
-/// field would be a TID — but the TGID portion of `pid_tgid` is always the
-/// process's tgid.  This keeps PID-recycling trust inheritance (Section 9.3)
-/// impossible while leaving live threads' trust intact.
-///
-/// Tracepoint format, kernel v6.16+ (in v6.16 `sched_process_exit` stopped
-/// being a plain `DEFINE_EVENT` of `sched_process_template` and gained the
-/// trailing `group_dead` field — the only difference; `comm` is a fixed
-/// `__array(char, 16)` in every kernel version, after the common header):
-///
-/// ```text
-///   char comm[16];      // offset  8
-///   pid_t pid;          // offset 24
-///   int prio;           // offset 28
-///   bool group_dead;    // offset 32  <- what we need
-/// ```
+#[lsm]
+pub fn dotwall_bprm_committed(ctx: LsmContext) -> i32 {
+    let bprm = argument::<linux_binprm>(&ctx, 0);
+    let task = co_re::current_task();
+    let key = task as u64;
+    let _ = PID_TO_SCRIPT.remove(&pid());
+    if !bprm.is_null() {
+        if let Some(pending) = unsafe { PENDING_EXEC.get(&key) } {
+            let mut process = *pending;
+            process.executable =
+                file_id(unsafe { shim_linux_binprm_file(bprm) }).unwrap_or_default();
+            process.start_time = co_re::start_time(task);
+            let _ = PID_TO_SCRIPT.insert(&pid(), &process, 0);
+        }
+    }
+    let _ = PENDING_EXEC.remove(&key);
+    0
+}
+
+#[tracepoint(name = "sched_process_exec", category = "sched")]
+pub fn trace_exec(_: TracePointContext) -> i32 {
+    0
+}
 #[tracepoint(name = "sched_process_exit", category = "sched")]
-pub fn trace_exit(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
-    // `__field(bool, group_dead)` occupies one byte.  Zero means a non-final
-    // thread exit — nothing to clean up yet.
-    let group_dead: u8 = unsafe { ctx.read_at(EXIT_GROUP_DEAD_OFFSET).unwrap_or(0) };
-
-    if group_dead == 0 {
-        return 0;
+pub fn trace_exit(ctx: TracePointContext) -> i32 {
+    if unsafe { ctx.read_at::<u8>(EXIT_GROUP_DEAD_OFFSET) }.unwrap_or(0) != 0 {
+        let _ = PID_TO_SCRIPT.remove(&pid());
     }
-
-    let tgid = tgid_from_pid_tgid(bpf_get_current_pid_tgid());
-    let _ = PID_TO_SCRIPT.remove(&tgid);
+    let _ = PENDING_EXEC.remove(&(co_re::current_task() as u64));
     0
 }
-
-/// Tracepoint on `sched_process_fork` to prevent child trust inheritance.
-///
-/// Per design doc Section 9.3, children of a registered process do not
-/// automatically inherit trust.  The fork tracepoint fires in the *parent's*
-/// task context while the child has not exec'd yet, so we can clear (or
-/// pre-hygiene) the child's `PID_TO_SCRIPT` entry before it could ever be
-/// consulted by the LSM hooks: the child's own entry only comes into
-/// existence via `sched_process_exec` after `execve()`.
-///
-/// Tracepoint format, kernel v6.16+ (in v6.16 `parent_comm`/`child_comm`
-/// became `__string` — i.e. `__data_loc u32` placeholders — instead of fixed
-/// `char[16]` arrays, which moved the pid fields; after the common header):
-///
-/// ```text
-///   u32 __data_loc parent_comm;  // offset  8
-///   pid_t parent_pid;            // offset 12
-///   u32 __data_loc child_comm;   // offset 16
-///   pid_t child_pid;             // offset 20  <- what we need
-///   [ dynamic string data ]
-/// ```
-///
-/// NOTE: there is no `child_tgid` field in this tracepoint, only `child_pid`.
-/// For a new process (no CLONE_THREAD), `child_pid` is the new group leader's
-/// PID, which is its future tgid.  For a new thread (CLONE_THREAD),
-/// `child_pid` is a fresh TID inside the parent's process.
-///
-/// Removing `child_pid` is safe even for thread creation: a newly allocated
-/// PID/TID can never numerically equal a live registered TGID, since live
-/// PIDs are unique — so the remove either clears nothing (new process) or
-/// clears a stale entry left behind by a previous owner of this PID, which is
-/// exactly the pre-exec hygiene we want.
 #[tracepoint(name = "sched_process_fork", category = "sched")]
-pub fn trace_fork(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
-    // SAFETY: read_at reads raw tracepoint data.  child_pid is at fixed
-    // offset 20 on v6.16+ (8 bytes common header + 4 bytes __data_loc
-    // parent_comm + 4 bytes parent_pid + 4 bytes __data_loc child_comm).
-    let child_pid: i32 = unsafe { ctx.read_at(FORK_CHILD_PID_OFFSET).unwrap_or(0) };
-
-    if child_pid <= 0 {
-        return 0;
+pub fn trace_fork(ctx: TracePointContext) -> i32 {
+    let child = unsafe { ctx.read_at::<u32>(FORK_CHILD_PID_OFFSET) }.unwrap_or(0);
+    if child != 0 {
+        let _ = PID_TO_SCRIPT.remove(&child);
     }
-
-    // The child has not exec'd yet — it must not inherit the parent's script
-    // association.  Clear anything stale for this PID.
-    let _ = PID_TO_SCRIPT.remove(&(child_pid as u32));
     0
 }

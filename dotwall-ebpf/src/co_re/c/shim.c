@@ -48,6 +48,11 @@ struct inode
 	struct kuid_t i_uid;
 	struct kgid_t i_gid;
 	struct super_block *i_sb;
+	long long i_size;
+	long long i_mtime_sec;
+	long long i_ctime_sec;
+	unsigned int i_mtime_nsec;
+	unsigned int i_ctime_nsec;
 } __attribute__((preserve_access_index));
 
 SHIM(inode, i_mode);
@@ -55,22 +60,34 @@ SHIM(inode, i_ino);
 _SHIM_GETTER_BPF_CORE_READ(uid_t, shim_inode_i_uid(struct inode *inode), inode, i_uid.val);
 _SHIM_GETTER_BPF_CORE_READ(gid_t, shim_inode_i_gid(struct inode *inode), inode, i_gid.val);
 SHIM(inode, i_sb);
+SHIM(inode, i_size);
+SHIM(inode, i_mtime_sec);
+SHIM(inode, i_ctime_sec);
+SHIM(inode, i_mtime_nsec);
+SHIM(inode, i_ctime_nsec);
 
 struct qstr
 {
+	unsigned int hash;
+	unsigned int len;
 	const unsigned char *name;
 } __attribute__((preserve_access_index));
 
 SHIM(qstr, name);
+SHIM(qstr, len);
 
 struct dentry
 {
 	struct qstr d_name;
 	struct inode *d_inode;
+	struct dentry *d_parent;
 } __attribute__((preserve_access_index));
 
 SHIM(dentry, d_name);
 SHIM(dentry, d_inode);
+SHIM(dentry, d_parent);
+_SHIM_GETTER_BPF_CORE_READ(const unsigned char *, shim_dentry_name(struct dentry *dentry), dentry, d_name.name);
+_SHIM_GETTER_BPF_CORE_READ(unsigned int, shim_dentry_name_len(struct dentry *dentry), dentry, d_name.len);
 
 struct vfsmount
 {
@@ -106,13 +123,59 @@ SHIM(filename, name);
 
 // --- task_struct for parent PID resolution ---
 
+struct mm_struct {
+	struct file *exe_file;
+} __attribute__((preserve_access_index));
+
 struct task_struct
 {
 	pid_t pid;
 	pid_t tgid;
 	struct task_struct *real_parent;
+	struct task_struct *group_leader;
+	struct mm_struct *mm;
+	unsigned long long start_boottime;
 } __attribute__((preserve_access_index));
 
 SHIM(task_struct, pid);
 SHIM(task_struct, tgid);
 SHIM(task_struct, real_parent);
+SHIM(task_struct, group_leader);
+SHIM(task_struct, start_boottime);
+
+__attribute__((always_inline)) struct file *shim_task_executable(struct task_struct *task) {
+	struct mm_struct *mm = BPF_CORE_READ(task, mm);
+	return mm ? BPF_CORE_READ(mm, exe_file) : 0;
+}
+
+struct vm_area_struct {
+	struct file *vm_file;
+	unsigned long vm_flags;
+} __attribute__((preserve_access_index));
+SHIM(vm_area_struct, vm_file);
+SHIM(vm_area_struct, vm_flags);
+
+struct linux_binprm {
+	struct file *file;
+	const char *filename;
+	const char *interp;
+	char buf[256];
+} __attribute__((preserve_access_index));
+SHIM(linux_binprm, file);
+SHIM(linux_binprm, filename);
+SHIM(linux_binprm, interp);
+
+__attribute__((always_inline)) unsigned short shim_bprm_magic(struct linux_binprm *bprm) {
+	unsigned short magic = 0;
+	bpf_probe_read_kernel(&magic, sizeof(magic), __builtin_preserve_access_index(&bprm->buf[0]));
+	return magic;
+}
+
+// Direct CO-RE loads preserve BTF pointer provenance required by these helpers.
+__attribute__((always_inline)) int shim_bprm_hash(struct linux_binprm *bprm, void *hash) {
+	return bpf_ima_file_hash(bprm->file, hash, 32);
+}
+
+__attribute__((always_inline)) long shim_file_path(struct file *file, char *path, unsigned int size) {
+	return bpf_d_path(__builtin_preserve_access_index(&file->f_path), path, size);
+}
