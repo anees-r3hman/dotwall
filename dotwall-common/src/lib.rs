@@ -24,6 +24,22 @@ pub const MAX_PATH_LEN: usize = 256;
 pub const MAX_COMM_LEN: usize = 16;
 pub const HASH_LEN: usize = 32;
 
+/// Byte offset and size of the `filename` `__data_loc` descriptor in the
+/// `sched_process_exec` tracepoint record.  Userspace validates this against
+/// tracefs at startup.
+pub const EXEC_FILENAME_OFFSET: usize = 8;
+pub const EXEC_FILENAME_SIZE: usize = 4;
+
+/// Byte offset and size of `group_dead` in the v6.16+ `sched_process_exit`
+/// tracepoint record.  Userspace validates these against tracefs at startup.
+pub const EXIT_GROUP_DEAD_OFFSET: usize = 32;
+pub const EXIT_GROUP_DEAD_SIZE: usize = 1;
+
+/// Byte offset and size of `child_pid` in the v6.16+ `sched_process_fork`
+/// tracepoint record.  Userspace validates these against tracefs at startup.
+pub const FORK_CHILD_PID_OFFSET: usize = 20;
+pub const FORK_CHILD_PID_SIZE: usize = 4;
+
 #[repr(C)]
 pub struct TrustEntry {
     pub uid: u32,
@@ -43,6 +59,12 @@ pub struct FdKey {
 pub struct FdInfo {
     pub path: [u8; MAX_PATH_LEN],
     pub access_level: u32,
+    /// The TGID of the original opener.  Used to detect fd inheritance:
+    /// if the current process differs from the original opener, the fd
+    /// was inherited (via fork or SCM_RIGHTS).
+    pub opener_tgid: u32,
+    /// Reserved for future use (e.g. open count, close timestamp).
+    pub _reserved: u32,
 }
 
 #[repr(C)]

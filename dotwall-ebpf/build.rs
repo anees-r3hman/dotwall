@@ -78,9 +78,7 @@ fn find_libbpf_include() -> Option<String> {
         }
     }
 
-    eprintln!(
-        "warning: libbpf headers not found. Set LIBBPF_INCLUDE or install libbpf-dev."
-    );
+    eprintln!("warning: libbpf headers not found. Set LIBBPF_INCLUDE or install libbpf-dev.");
     None
 }
 

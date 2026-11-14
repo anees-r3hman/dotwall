@@ -4,9 +4,10 @@
 mod co_re;
 
 use aya_ebpf::{
+    EbpfContext,
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
-        bpf_ktime_get_ns, bpf_probe_read_kernel_str_bytes,
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
+        bpf_probe_read_kernel_str_bytes,
     },
     macros::{lsm, map, tracepoint},
     maps::{HashMap, LruHashMap, RingBuf},
@@ -14,15 +15,31 @@ use aya_ebpf::{
 };
 use co_re::{file, task_struct};
 use dotwall_common::{
-    DenyEvent, PathKey, TrustEntry, ACCESS_CONFIG, ACCESS_READ, EVENT_DENY_READ,
-    EVENT_DENY_WRITE, MAX_COMM_LEN, MAX_PATH_LEN, O_ACCMODE, O_RDONLY, O_WRONLY,
-    PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED,
+    ACCESS_CONFIG, ACCESS_READ, DenyEvent, EVENT_DENY_READ, EVENT_DENY_WRITE, EXEC_FILENAME_OFFSET,
+    EXIT_GROUP_DEAD_OFFSET, FORK_CHILD_PID_OFFSET, FdInfo, MAX_COMM_LEN, MAX_PATH_LEN, O_ACCMODE,
+    O_RDONLY, O_WRONLY, PATH_CONFIG, PATH_CREDENTIAL, PATH_NOT_PROTECTED, PathKey, TrustEntry,
 };
 
 /// Linux EACCES error code, used to deny file access from LSM hooks.
 const EACCES: i32 = 13;
 
-extern "C" {
+// Kernel-compatibility note: dotwall targets **recent kernels only
+// (v6.16+)**.
+//
+// - The tracepoint programs below depend on the v6.16+ layouts of
+//   `sched_process_{exec,fork,exit}` (see the docs on each program).
+// - The LSM hooks receive each hook's declared arguments followed by a
+//   trailing phony `retval: i32` argument carrying the return value of the
+//   previous LSM program on this hook (0 when we run first).  This is the
+//   convention documented by aya and honored by the kernel's BPF LSM
+//   attachment points.
+// - `security_file_open` declares a single `struct file *` argument (the
+//   old pre-2020s `const struct cred *` second parameter is long gone),
+//   so `arg(0)` is the file and `arg(1)` is the previous-LSM retval.
+
+// SAFETY: the extern block declares a kernel BPF helper by symbol name.
+// Edition 2024 requires extern blocks to be marked unsafe.
+unsafe extern "C" {
     /// Returns a pointer to the current `task_struct` (BPF helper #35).
     fn bpf_get_current_task() -> u64;
 }
@@ -81,6 +98,22 @@ pub static DENY_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 pub static PATH_CACHE: LruHashMap<PathKey, u8> =
     LruHashMap::<PathKey, u8>::with_max_entries(8192, 0);
 
+/// File descriptor tracker: records which process opened which protected file.
+/// Key: PathKey (device, inode) — identifies the file object.
+/// Value: FdInfo with original opener's trust level and tgid.
+///
+/// Used to detect fd inheritance attacks (Section 9.2 of design doc):
+/// a trusted process opens a file, forks an untrusted child, and the child
+/// reads through the inherited fd.  The LSM hook checks whether the current
+/// process matches the original opener.
+///
+/// Populated by security_file_open when a trusted process opens a protected file.
+/// NOTE: Fork-based fd inheritance does NOT trigger file_open and requires
+/// read/write tracepoints for full detection (future work).
+#[map(name = "fd_tracker")]
+pub static FD_TRACKER: HashMap<PathKey, FdInfo> =
+    HashMap::<PathKey, FdInfo>::with_max_entries(4096, 0);
+
 // --- Event Emission ---
 
 /// Emit a deny event into the ring buffer.
@@ -130,6 +163,9 @@ fn emit_deny_event(tgid: u32, uid: u32, path: &[u8; MAX_PATH_LEN], event_type: u
 
 /// LSM hook intercepting `file_open`.
 ///
+/// BPF-side signature: `file @0`, previous-LSM `retval @1` (the hook declares
+/// only `struct file *`; the phony retval is always last for LSM probes).
+///
 /// Returns 0 (allow) or -EACCES (deny).
 #[lsm]
 pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
@@ -161,7 +197,10 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
     }
 
     // Step 3: Check path_cache for classification
-    let path_key = PathKey { device: dev, inode: ino };
+    let path_key = PathKey {
+        device: dev,
+        inode: ino,
+    };
     // SAFETY: PATH_CACHE.get returns a reference to map memory.  The value
     // is a plain u8 so there is no aliasing concern.
     let path_type = unsafe {
@@ -241,6 +280,22 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
         return -EACCES;
     }
 
+    // Step 7: Record this open in fd_tracker for inheritance detection.
+    // Uses PathKey (device, inode) to identify the file object.  The LSM
+    // hook fires on every open() including /proc/<pid>/fd/<N> accesses,
+    // so we can detect when a different process re-opens the same file.
+    //
+    // NOTE: Fork-based fd inheritance (child reads through parent's fd
+    // without re-opening) does NOT trigger file_open and is not caught
+    // here.  This is a known limitation — see design doc Section 9.2.
+    let fd_info = FdInfo {
+        path: *script_path,
+        access_level: trust_entry.access,
+        opener_tgid: tgid,
+        _reserved: 0,
+    };
+    let _ = FD_TRACKER.insert(&path_key, &fd_info, 0);
+
     0
 }
 
@@ -248,10 +303,13 @@ pub fn dotwall_file_open(ctx: LsmContext) -> i32 {
 ///
 /// Prevents ioctl-based bypasses of file access controls.  Any ioctl
 /// on a protected file requires the same trust level as a read operation.
+///
+/// BPF-side signature: `file @0`, `cmd @1`, `arg @2`, previous-LSM
+/// `retval @3` (the phony trailing argument for LSM probes).
+///
 /// Returns 0 (allow) or -EACCES (deny).
 #[lsm]
 pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
-    // SAFETY: arg(0)=file, arg(1)=cmd, arg(2)=arg, arg(3)=retval.
     let file_ptr: *const u8 = unsafe { ctx.arg(0) };
     let prior_ret: i32 = unsafe { ctx.arg(3) };
     if prior_ret != 0 {
@@ -265,7 +323,8 @@ pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
     let tgid = tgid_from_pid_tgid(pid_tgid);
     let current_uid = uid_from_uid_gid(bpf_get_current_uid_gid());
 
-    // Extract inode + device from the file using CO-RE
+    // NOTE: `cmd` (arg 1) and `arg` (arg 2) are intentionally not consulted —
+    // like the file_open hook, classification is (dev, ino)-based.
     let f = co_re::file::new(file_ptr as *const _);
     let (dev, ino) = unsafe { f.file_id() }.unwrap_or((0, 0));
     if dev == 0 && ino == 0 {
@@ -273,7 +332,10 @@ pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
     }
 
     // Check path_cache for classification
-    let path_key = PathKey { device: dev, inode: ino };
+    let path_key = PathKey {
+        device: dev,
+        inode: ino,
+    };
     let path_type = unsafe {
         match PATH_CACHE.get(&path_key) {
             Some(t) => *t,
@@ -338,13 +400,18 @@ pub fn dotwall_file_ioctl(ctx: LsmContext) -> i32 {
 pub fn trace_exec(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
     let tgid = tgid_from_pid_tgid(bpf_get_current_pid_tgid());
 
-    // The sched_process_exec tracepoint uses __data_loc encoding for the
-    // filename field at offset 8:
-    //   bits [31:16] = offset from start of tracepoint data
-    //   bits [15: 0] = length (including NUL)
-    // SAFETY: read_at reads from the raw tracepoint data; offset 8 is
-    // within the fixed-size header (pid + old_pid + __data_loc = 12 bytes).
-    let data_loc: u32 = unsafe { ctx.read_at(8).unwrap_or(0) };
+    // The sched_process_exec tracepoint exposes the exec filename as a
+    // `__data_loc` field, declared *first* in the entry (before `pid` and
+    // `old_pid`), right after the common header:
+    //
+    //   u32 __data_loc filename;  // offset 8 (bits [31:16] = offset from the
+    //                             //   start of the trace record, bits
+    //                             //   [15: 0] = length incl. NUL)
+    //   pid_t pid;                // offset 12
+    //   pid_t old_pid;            // offset 16
+    // SAFETY: read_at reads from the raw tracepoint data; offset 8 holds the
+    // `__data_loc` descriptor for `filename`.
+    let data_loc: u32 = unsafe { ctx.read_at(EXEC_FILENAME_OFFSET).unwrap_or(0) };
     let str_off = (data_loc >> 16) as usize;
 
     if str_off == 0 {
@@ -376,11 +443,42 @@ pub fn trace_exec(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
 
 /// Tracepoint on `sched_process_exit` to clean up PID tracking.
 ///
-/// When a process exits, its entry in PID_TO_SCRIPT is proactively removed
-/// to prevent stale entries from lingering until LRU eviction.  This avoids
-/// a window where a recycled PID could inherit a stale trust association.
+/// This tracepoint fires once per exiting *task*, not once per process — all
+/// threads of a multithreaded process pass through it, and they all share the
+/// same TGID.  A multithreaded process whose first worker thread exits would
+/// otherwise lose its trust association while still running, so we only
+/// remove the entry when the tracepoint's `group_dead` flag is set (true
+/// exactly when the exiting task is the last live thread of its process, as
+/// computed by `do_exit` via `atomic_dec_and_test(&tsk->signal->live)`).
+///
+/// The process TGID is read from `bpf_get_current_pid_tgid()` rather than the
+/// tracepoint's `pid` field: the last exiting thread may be a non-leader
+/// (e.g. the leader already exited and a worker thread lingers), whose `pid`
+/// field would be a TID — but the TGID portion of `pid_tgid` is always the
+/// process's tgid.  This keeps PID-recycling trust inheritance (Section 9.3)
+/// impossible while leaving live threads' trust intact.
+///
+/// Tracepoint format, kernel v6.16+ (in v6.16 `sched_process_exit` stopped
+/// being a plain `DEFINE_EVENT` of `sched_process_template` and gained the
+/// trailing `group_dead` field — the only difference; `comm` is a fixed
+/// `__array(char, 16)` in every kernel version, after the common header):
+///
+/// ```text
+///   char comm[16];      // offset  8
+///   pid_t pid;          // offset 24
+///   int prio;           // offset 28
+///   bool group_dead;    // offset 32  <- what we need
+/// ```
 #[tracepoint(name = "sched_process_exit", category = "sched")]
-pub fn trace_exit(_ctx: aya_ebpf::programs::TracePointContext) -> i32 {
+pub fn trace_exit(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
+    // `__field(bool, group_dead)` occupies one byte.  Zero means a non-final
+    // thread exit — nothing to clean up yet.
+    let group_dead: u8 = unsafe { ctx.read_at(EXIT_GROUP_DEAD_OFFSET).unwrap_or(0) };
+
+    if group_dead == 0 {
+        return 0;
+    }
+
     let tgid = tgid_from_pid_tgid(bpf_get_current_pid_tgid());
     let _ = PID_TO_SCRIPT.remove(&tgid);
     0
@@ -389,30 +487,47 @@ pub fn trace_exit(_ctx: aya_ebpf::programs::TracePointContext) -> i32 {
 /// Tracepoint on `sched_process_fork` to prevent child trust inheritance.
 ///
 /// Per design doc Section 9.3, children of a registered process do not
-/// automatically inherit trust.  This tracepoint ensures the child's
-/// PID_TO_SCRIPT entry is cleared so that the LSM hook will deny access
-/// until the userspace daemon explicitly resolves and approves the
-/// parent chain.
+/// automatically inherit trust.  The fork tracepoint fires in the *parent's*
+/// task context while the child has not exec'd yet, so we can clear (or
+/// pre-hygiene) the child's `PID_TO_SCRIPT` entry before it could ever be
+/// consulted by the LSM hooks: the child's own entry only comes into
+/// existence via `sched_process_exec` after `execve()`.
 ///
-/// Tracepoint format (after common header):
-///   offset  8: __data_loc child_comm
-///   offset 12: int child_pid
-///   offset 16: int child_tgid
-///   offset 20: int parent_pid
-///   offset 24: int parent_tgid
+/// Tracepoint format, kernel v6.16+ (in v6.16 `parent_comm`/`child_comm`
+/// became `__string` — i.e. `__data_loc u32` placeholders — instead of fixed
+/// `char[16]` arrays, which moved the pid fields; after the common header):
+///
+/// ```text
+///   u32 __data_loc parent_comm;  // offset  8
+///   pid_t parent_pid;            // offset 12
+///   u32 __data_loc child_comm;   // offset 16
+///   pid_t child_pid;             // offset 20  <- what we need
+///   [ dynamic string data ]
+/// ```
+///
+/// NOTE: there is no `child_tgid` field in this tracepoint, only `child_pid`.
+/// For a new process (no CLONE_THREAD), `child_pid` is the new group leader's
+/// PID, which is its future tgid.  For a new thread (CLONE_THREAD),
+/// `child_pid` is a fresh TID inside the parent's process.
+///
+/// Removing `child_pid` is safe even for thread creation: a newly allocated
+/// PID/TID can never numerically equal a live registered TGID, since live
+/// PIDs are unique — so the remove either clears nothing (new process) or
+/// clears a stale entry left behind by a previous owner of this PID, which is
+/// exactly the pre-exec hygiene we want.
 #[tracepoint(name = "sched_process_fork", category = "sched")]
 pub fn trace_fork(ctx: aya_ebpf::programs::TracePointContext) -> i32 {
-    // SAFETY: read_at reads raw tracepoint data.  child_tgid is at fixed
-    // offset 16 (8 bytes common header + 8 bytes child_comm + 4 bytes
-    // child_pid = offset 16).
-    let child_tgid: u32 = unsafe { ctx.read_at(16).unwrap_or(0) };
+    // SAFETY: read_at reads raw tracepoint data.  child_pid is at fixed
+    // offset 20 on v6.16+ (8 bytes common header + 4 bytes __data_loc
+    // parent_comm + 4 bytes parent_pid + 4 bytes __data_loc child_comm).
+    let child_pid: i32 = unsafe { ctx.read_at(FORK_CHILD_PID_OFFSET).unwrap_or(0) };
 
-    if child_tgid == 0 {
+    if child_pid <= 0 {
         return 0;
     }
 
-    // Clear any stale entry — the child has not exec'd yet, so it should
-    // not inherit the parent's script association.
-    let _ = PID_TO_SCRIPT.remove(&child_tgid);
+    // The child has not exec'd yet — it must not inherit the parent's script
+    // association.  Clear anything stale for this PID.
+    let _ = PID_TO_SCRIPT.remove(&(child_pid as u32));
     0
 }

@@ -1,3 +1,5 @@
+mod tracefs;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -17,6 +19,8 @@ async fn main() -> Result<()> {
 
     let ebpf_bytes = std::fs::read(&cli.ebpf)
         .with_context(|| format!("failed to read eBPF object: {}", cli.ebpf.display()))?;
+
+    tracefs::validate_kernel_layout().context("kernel tracepoint layout validation failed")?;
 
     let _ebpf = aya::EbpfLoader::new()
         .load(&ebpf_bytes)
