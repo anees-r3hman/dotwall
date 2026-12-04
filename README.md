@@ -317,7 +317,6 @@ manual edits are not overwritten; reload them before making CLI changes.
 
 ```sh
 nix develop               # shell with nightly Rust, clang/libclang, bpf-linker, libbpf
-make test                 # unit, CLI, socket, and policy tests
 cargo fmt --all -- --check
 nix fmt -- --check .
 nix flake check           # package build and NixOS module test
@@ -330,16 +329,74 @@ build (`cargo xtask build-ebpf`, also run by `make build`) works without a syste
 libclang installation. It does not replace `rustup`: the xtask still invokes
 `rustup run nightly`, so a rustup-managed nightly toolchain must be installed.
 
-The live enforcement test requires root, BPF LSM, tracefs, and a freshly built
-eBPF object. Run it only on a disposable compatible host:
+## Testing
+
+Run `make test` for the unit, CLI, socket, and policy tests and Clippy. These
+checks do not require root or load eBPF programs.
+
+### Live enforcement in QEMU
+
+Use a disposable Linux guest. This example boots an existing guest disk image
+with a temporary overlay:
 
 ```sh
-sudo -E cargo test -p dotwall --test enforcement live_enforcement \
-  -- --ignored --test-threads=1
+qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 4 \
+  -drive file=dotwall-test.qcow2,format=qcow2,if=virtio -snapshot
 ```
 
-Set `DOTWALL_TEST_ROOT` to a root-owned, non-writable-by-others directory on a
-mounted Btrfs subvolume to run the same test against Btrfs instead of `/run`.
+The guest needs Linux 6.16 or newer, kernel BTF at `/sys/kernel/btf/vmlinux`,
+and `bpf` in the active LSM list. If `bpf` is missing, append it to the guest's
+existing `lsm=` boot parameter and reboot. Check the LSM list and mount tracefs
+inside the guest:
+
+```sh
+cat /sys/kernel/security/lsm
+sudo mountpoint -q /sys/kernel/tracing ||
+  sudo mount -t tracefs tracefs /sys/kernel/tracing
+```
+
+Copy the checkout you want to test into the guest and build it there. From the
+checkout, with the development toolchain and `jq` available, build as your
+normal user and run the test binary as root:
+
+```bash
+set -o pipefail
+cargo xtask build-ebpf
+probe=$(cargo test -p dotwall --test enforcement --no-run --message-format=json |
+  jq -er 'select(.reason == "compiler-artifact" and .target.name == "enforcement"
+    and .executable != null) | .executable')
+sudo "$probe" --ignored --exact live_enforcement --nocapture
+```
+
+The test starts its own daemon with a temporary configuration under `/run`
+and checks access as UID `65534` using dummy credentials and config files.
+
+#### Repeat on a Btrfs subvolume
+
+Install `btrfs-progs` in the guest. If Btrfs is a module, load it with
+`sudo modprobe btrfs` and check that `/sys/kernel/btf/btrfs` exists before
+running the test. Create a scratch filesystem and set `DOTWALL_TEST_ROOT` to a
+directory on its subvolume:
+
+```bash
+image=$(mktemp /var/tmp/dotwall-btrfs.XXXXXX)
+mount_dir=$(sudo mktemp -d /mnt/dotwall-btrfs.XXXXXX)
+sudo chmod 0755 "$mount_dir"
+truncate -s 256M "$image"
+mkfs.btrfs -f "$image"
+sudo mount -t btrfs -o loop "$image" "$mount_dir"
+sudo btrfs subvolume create "$mount_dir/test"
+
+sudo env DOTWALL_TEST_ROOT="$mount_dir/test" \
+  "$probe" --ignored --exact live_enforcement --nocapture
+```
+
+Both runs should report `1 passed; 0 failed`. After the Btrfs run, clean up the
+scratch filesystem:
+
+```sh
+sudo umount "$mount_dir" && sudo rmdir "$mount_dir" && rm -- "$image"
+```
 
 ## Documentation
 
