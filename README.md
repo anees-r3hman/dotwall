@@ -45,6 +45,8 @@ dotwall is licensed under the [MIT License](LICENSE).
   ```
 
 - Root privileges to run the daemon and to register or remove policy entries.
+- For modular Btrfs, enable `CONFIG_DEBUG_INFO_BTF_MODULES` and load the Btrfs
+  module before starting dotwall so its subvolume metadata is available.
 - For building from source: Rust nightly with the `rust-src` component,
   `bpf-linker`, Clang/libclang, and libbpf headers. The Nix flake supplies all of
   these automatically.
@@ -329,6 +331,9 @@ eBPF object. Run it only on a disposable compatible host:
 sudo -E cargo test -p dotwall --test enforcement live_enforcement \
   -- --ignored --test-threads=1
 ```
+
+Set `DOTWALL_TEST_ROOT` to a root-owned, non-writable-by-others directory on a
+mounted Btrfs subvolume to run the same test against Btrfs instead of `/run`.
 
 ## Documentation
 

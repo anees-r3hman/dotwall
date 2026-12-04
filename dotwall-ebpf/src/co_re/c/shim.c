@@ -27,9 +27,8 @@
 
 struct super_block {
   unsigned int s_dev;
+  unsigned long s_magic;
 } __attribute__((preserve_access_index));
-
-SHIM(super_block, s_dev);
 
 struct kuid_t {
   uid_t val;
@@ -58,12 +57,55 @@ _SHIM_GETTER_BPF_CORE_READ(uid_t, shim_inode_i_uid(struct inode *inode), inode,
                            i_uid.val);
 _SHIM_GETTER_BPF_CORE_READ(gid_t, shim_inode_i_gid(struct inode *inode), inode,
                            i_gid.val);
-SHIM(inode, i_sb);
 SHIM(inode, i_size);
 SHIM(inode, i_mtime_sec);
 SHIM(inode, i_ctime_sec);
 SHIM(inode, i_mtime_nsec);
 SHIM(inode, i_ctime_nsec);
+
+struct btrfs_root {
+  unsigned int anon_dev;
+} __attribute__((preserve_access_index));
+
+struct btrfs_inode {
+  struct btrfs_root *root;
+  struct inode vfs_inode;
+} __attribute__((preserve_access_index));
+
+#define BTRFS_SUPER_MAGIC 0x9123683e
+
+// Match stat(): Btrfs reports the subvolume's anonymous device, since inode
+// numbers are only unique within a subvolume. Other filesystems use s_dev.
+__attribute__((always_inline)) long shim_inode_device(struct inode *inode) {
+  struct super_block *sb = BPF_CORE_READ(inode, i_sb);
+  unsigned long magic = 0;
+  unsigned int device = 0;
+
+  if (!sb || BPF_CORE_READ_INTO(&magic, sb, s_magic))
+    return -1;
+
+  if (magic != BTRFS_SUPER_MAGIC) {
+    if (BPF_CORE_READ_INTO(&device, sb, s_dev))
+      return -1;
+    return device;
+  }
+
+  // These types are absent when Btrfs is unavailable or its module BTF was
+  // absent at load time. Never substitute the filesystem-wide device ID.
+  if (!bpf_core_field_exists(struct btrfs_inode, vfs_inode) ||
+      !bpf_core_field_exists(struct btrfs_inode, root) ||
+      !bpf_core_field_exists(struct btrfs_root, anon_dev))
+    return -1;
+
+  struct btrfs_inode *btrfs =
+      (void *)((char *)inode -
+               bpf_core_field_offset(struct btrfs_inode, vfs_inode));
+  struct btrfs_root *root = BPF_CORE_READ(btrfs, root);
+  if (!root || BPF_CORE_READ_INTO(&device, root, anon_dev) || !device)
+    return -1;
+
+  return device;
+}
 
 struct qstr {
   unsigned int hash;
@@ -109,7 +151,8 @@ struct file {
 } __attribute__((preserve_access_index));
 
 SHIM(file, f_inode);
-SHIM(file, f_path);
+_SHIM_GETTER_BPF_CORE_READ(struct dentry *, shim_file_dentry(struct file *file),
+                          file, f_path.dentry);
 SHIM(file, f_flags);
 
 struct filename {

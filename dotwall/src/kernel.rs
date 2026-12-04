@@ -1,3 +1,5 @@
+mod btf;
+
 use std::{
     borrow::BorrowMut,
     collections::BTreeMap,
@@ -72,7 +74,12 @@ impl Kernel {
             tracing::debug!(error = %std::io::Error::last_os_error(), "could not raise memlock limit");
         }
 
-        let mut ebpf = EbpfLoader::new()
+        let btrfs_btf = btf::with_btrfs_module()?;
+        let mut loader = EbpfLoader::new();
+        if let Some(btf) = &btrfs_btf {
+            loader.btf(Some(btf));
+        }
+        let mut ebpf = loader
             .load(&bytes)
             .context("failed to load eBPF object (check BPF privileges and kernel BTF)")?;
 

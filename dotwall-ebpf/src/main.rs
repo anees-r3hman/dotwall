@@ -143,7 +143,16 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
         }
 
         let node = &mut scratch.nodes[depth];
-        node.id = unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }.unwrap_or_default();
+        let inode = unsafe { shim_dentry_d_inode(dentry) };
+        node.id = if inode.is_null() {
+            // A create/link destination can be a negative dentry. Its parents
+            // still need to be checked against the path rules.
+            PathKey::default()
+        } else if let Some(id) = co_re::inode_id(inode) {
+            id
+        } else {
+            return PATH_ERROR;
+        };
         node.name = [0; MAX_PATH_LEN];
         let length = unsafe { shim_dentry_name_len(dentry) } as usize;
         if length >= MAX_PATH_LEN {

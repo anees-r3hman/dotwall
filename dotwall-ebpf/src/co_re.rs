@@ -9,6 +9,10 @@ pub mod bindings {
 use bindings::*;
 use dotwall_common::{FileVersion, PathKey};
 
+// Linux stores its multigrain timestamp query flag in i_ctime_nsec. stat()
+// clears it before returning the timestamp used by the daemon.
+const I_CTIME_QUERIED: u32 = 1 << 31;
+
 pub fn inode_id(ptr: *mut bindings::inode) -> Option<PathKey> {
     if ptr.is_null() {
         return None;
@@ -16,13 +20,8 @@ pub fn inode_id(ptr: *mut bindings::inode) -> Option<PathKey> {
 
     // SAFETY: shims use bpf_probe_read_kernel; inaccessible memory is not dereferenced.
     unsafe {
-        let sb = shim_inode_i_sb(ptr);
-        if sb.is_null() {
-            return None;
-        }
-
         Some(PathKey {
-            device: shim_super_block_s_dev(sb) as u64,
+            device: u64::try_from(shim_inode_device(ptr)).ok()?,
             inode: shim_inode_i_ino(ptr),
         })
     }
@@ -55,7 +54,7 @@ pub fn file_version(ptr: *mut bindings::file) -> Option<FileVersion> {
             mtime_sec: shim_inode_i_mtime_sec(inode),
             ctime_sec: shim_inode_i_ctime_sec(inode),
             mtime_nsec: shim_inode_i_mtime_nsec(inode),
-            ctime_nsec: shim_inode_i_ctime_nsec(inode),
+            ctime_nsec: shim_inode_i_ctime_nsec(inode) & !I_CTIME_QUERIED,
         })
     }
 }
@@ -65,7 +64,7 @@ pub fn file_dentry(ptr: *mut bindings::file) -> *mut bindings::dentry {
         return core::ptr::null_mut();
     }
 
-    unsafe { shim_file_f_path(ptr).dentry }
+    unsafe { shim_file_dentry(ptr) }
 }
 
 pub fn current_task() -> *mut bindings::task_struct {

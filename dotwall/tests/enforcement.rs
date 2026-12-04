@@ -1,5 +1,6 @@
 //! Run explicitly as root on a disposable Linux 6.16+ host. No real home or
-//! credential paths are configured: every fixture lives under our /run directory.
+//! credential paths are configured: fixtures use a temporary directory under
+//! /run, or under DOTWALL_TEST_ROOT to exercise a different filesystem.
 
 use dotwall::{
     config::Config,
@@ -104,7 +105,10 @@ async fn live_enforcement() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = PathBuf::from(format!("/run/dotwall-test-{}-{unique}", std::process::id()));
+    let parent = std::env::var_os("DOTWALL_TEST_ROOT").unwrap_or_else(|| "/run".into());
+    let root = fs::canonicalize(parent)
+        .unwrap()
+        .join(format!("dotwall-test-{}-{unique}", std::process::id()));
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     let fixtures = Fixtures(root.clone());
