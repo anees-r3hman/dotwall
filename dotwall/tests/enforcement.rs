@@ -146,7 +146,12 @@ async fn live_enforcement() {
     let log_path = root.join("events.jsonl");
     let mut config = Config {
         credential_paths: vec![credentials.to_str().unwrap().into()],
-        config_paths: vec![config_dir.to_str().unwrap().into()],
+        // Overlap the broader config root with credentials: every matching
+        // prefix must be examined, and credential protection must win.
+        config_paths: vec![
+            data.to_str().unwrap().into(),
+            config_dir.to_str().unwrap().into(),
+        ],
         interpreters: vec![shell.clone()],
         ..Config::default()
     };
@@ -240,6 +245,23 @@ async fn live_enforcement() {
     fs::write(&fresh, "new secret").unwrap();
     fs::set_permissions(&fresh, fs::Permissions::from_mode(0o666)).unwrap();
     invoke(&probe, "read", &fresh, true, None);
+    // Exercise several callback iterations on inodes absent from the startup
+    // cache, and distinguish component prefixes from similarly named siblings.
+    let mut deep = credentials.clone();
+    for _ in 0..12 {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let deep_key = deep.join("key");
+    fs::write(&deep_key, "deep secret").unwrap();
+    fs::set_permissions(&deep_key, fs::Permissions::from_mode(0o666)).unwrap();
+    invoke(&probe, "read", &deep_key, true, None);
+    let sibling = data.join("credentials-sibling");
+    fs::create_dir(&sibling).unwrap();
+    let sibling_file = sibling.join("setting");
+    fs::write(&sibling_file, "config, not credentials").unwrap();
+    fs::set_permissions(&sibling_file, fs::Permissions::from_mode(0o666)).unwrap();
+    invoke(&probe, "read", &sibling_file, false, None);
     assert!(matches!(
         request(
             &socket,
@@ -286,6 +308,7 @@ async fn live_enforcement() {
     ));
     invoke(&probe, "write", &setting, false, None);
     invoke(&probe, "read", &key, true, None);
+    invoke(&probe, "read", &deep_key, true, None);
     assert!(matches!(
         request(
             &socket,

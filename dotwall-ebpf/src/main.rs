@@ -4,9 +4,10 @@
 mod co_re;
 
 use aya_ebpf::{
+    cty::{c_long, c_void},
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
-        bpf_probe_read_kernel_str_bytes,
+        bpf_loop, bpf_probe_read_kernel_str_bytes,
     },
     macros::{lsm, map, tracepoint},
     maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
@@ -90,9 +91,58 @@ struct Scratch {
 #[map(name = "scratch")]
 static SCRATCH: PerCpuArray<Scratch> = PerCpuArray::with_max_entries(1, 0);
 
+// bpf_loop requires a stack-resident context. Keep only traversal state here;
+// the large pathname buffers remain in the per-CPU scratch map. Raw pointers
+// retain the verifier's map-value provenance across synchronous callbacks.
+#[repr(C)]
+struct WalkContext {
+    scratch: *mut Scratch,
+    dentry: *mut dentry,
+    kind: u8,
+    writing: bool,
+    ancestor_write: bool,
+    error: bool,
+    finished: bool,
+}
+
+#[repr(C)]
+struct PrefixContext {
+    scratch: *mut Scratch,
+    depth: usize,
+    used: usize,
+    kind: u8,
+    writing: bool,
+    ancestor_write: bool,
+    error: bool,
+}
+
+#[repr(C)]
+struct AuditContext {
+    scratch: *mut Scratch,
+    depth: usize,
+    pos: usize,
+    error: bool,
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
+}
+
+/// Zero a 256-byte buffer without lowering to the compiler's byte-wise
+/// `memset`. The verifier explores every iteration of that byte loop for every
+/// state and burns through its 1M-instruction budget; 32 u64 stores keep the
+/// work bounded.
+///
+/// The caller must provide exclusive write access to an 8-byte-aligned buffer.
+#[inline(always)]
+unsafe fn zero_aligned(buf: *mut [u8; MAX_PATH_LEN]) {
+    let words = buf.cast::<u64>();
+    for index in 0..MAX_PATH_LEN / size_of::<u64>() {
+        // SAFETY: index is within the caller's aligned, writable buffer.
+        // Volatile keeps LLVM from converting these writes to memset.
+        unsafe { words.add(index).write_volatile(0) };
+    }
 }
 
 #[inline(always)]
@@ -116,12 +166,249 @@ fn stronger(old: u8, new: u8) -> u8 {
     }
 }
 
+// Callback indices and context scalars must be checked locally: the verifier
+// does not infer their bounds from bpf_loop's iteration count. Return only 0
+// (continue) or 1 (stop), and propagate enforcement errors through the context.
+#[inline(never)]
+unsafe extern "C" fn prefix_step(step: u64, context: *mut c_void) -> c_long {
+    // SAFETY: walk_step passes an initialized stack context to a synchronous
+    // helper; its scratch pointer is a reborrow of the live scratch-map value.
+    let context = unsafe { &mut *context.cast::<PrefixContext>() };
+    let step = step as usize;
+    let depth = context.depth;
+    if step >= MAX_ANCESTRY || depth >= MAX_ANCESTRY {
+        context.error = true;
+        return 1;
+    }
+    if step >= depth {
+        return 1;
+    }
+
+    let index = depth - step - 1;
+    let mut used = context.used;
+    if index >= MAX_ANCESTRY || used >= MAX_PATH_LEN {
+        context.error = true;
+        return 1;
+    }
+
+    let scratch = unsafe { &mut *context.scratch };
+    if step > 0 {
+        if used >= MAX_PATH_LEN - 1 {
+            return 1;
+        }
+
+        scratch.query.path[used] = b'/';
+        used += 1;
+    }
+
+    let remaining = MAX_PATH_LEN - used;
+    let copied = unsafe {
+        aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
+            scratch.query.path.as_mut_ptr().add(used).cast(),
+            remaining as u32,
+            scratch.nodes[index].name.as_ptr().cast(),
+        )
+    };
+    if copied <= 0 {
+        context.error = true;
+        return 1;
+    }
+    if copied as usize >= remaining {
+        return 1;
+    }
+
+    context.used = (used + copied as usize - 1).min(MAX_PATH_LEN - 1);
+    // Retain every component-boundary lookup, not just the full target path:
+    // a protected directory must also classify newly created descendants.
+    if let Some(class) = unsafe { PATH_RULES.get(&scratch.query) } {
+        if context.writing && step + 1 == depth && class & RULE_ANCESTOR != 0 {
+            context.ancestor_write = true;
+        }
+
+        context.kind = stronger(context.kind, class & 3);
+    }
+
+    0
+}
+
+#[inline(never)]
+unsafe extern "C" fn audit_step(step: u64, context: *mut c_void) -> c_long {
+    // SAFETY: walk_step lends the initialized stack context and scratch-map
+    // value exclusively for the duration of this synchronous helper call.
+    let context = unsafe { &mut *context.cast::<AuditContext>() };
+    let step = step as usize;
+    let depth = context.depth;
+    if step >= MAX_ANCESTRY || depth >= MAX_ANCESTRY {
+        context.error = true;
+        return 1;
+    }
+    if step >= depth {
+        return 1;
+    }
+
+    let index = depth - step - 1;
+    let mut pos = context.pos;
+    if index >= MAX_ANCESTRY || pos >= MAX_PATH_LEN {
+        context.error = true;
+        return 1;
+    }
+
+    let scratch = unsafe { &mut *context.scratch };
+    if pos < MAX_PATH_LEN - 1 {
+        scratch.target[pos] = b'/';
+        pos += 1;
+    }
+
+    if pos >= MAX_PATH_LEN - 1 {
+        scratch.flags |= EVENT_PATH_TRUNCATED;
+        return 1;
+    }
+
+    let remaining = MAX_PATH_LEN - pos;
+    let copied = unsafe {
+        aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
+            scratch.target.as_mut_ptr().add(pos).cast(),
+            remaining as u32,
+            scratch.nodes[index].name.as_ptr().cast(),
+        )
+    };
+    // Audit component failures truncate the pathname; unlike failed rule
+    // copies or canonical-anchor reads, they do not change enforcement.
+    if copied <= 0 || copied as usize >= remaining {
+        scratch.flags |= EVENT_PATH_TRUNCATED;
+        return 1;
+    }
+
+    context.pos = (pos + copied as usize - 1).min(MAX_PATH_LEN - 1);
+    0
+}
+
+#[inline(never)]
+unsafe extern "C" fn walk_step(depth: u64, context: *mut c_void) -> c_long {
+    // SAFETY: classify owns this initialized stack context and the scratch-map
+    // value until bpf_loop completes. Kernel pointers are read only via shims.
+    let context = unsafe { &mut *context.cast::<WalkContext>() };
+    let depth = depth as usize;
+    let dentry = context.dentry;
+    if depth >= MAX_ANCESTRY || dentry.is_null() {
+        context.error = true;
+        return 1;
+    }
+
+    let scratch = unsafe { &mut *context.scratch };
+    let node = &mut scratch.nodes[depth];
+    let inode = unsafe { shim_dentry_d_inode(dentry) };
+    node.id = if inode.is_null() {
+        // A create/link destination can be a negative dentry. Its parents
+        // still need to be checked against the path rules.
+        PathKey::default()
+    } else if let Some(id) = co_re::inode_id(inode) {
+        id
+    } else {
+        context.error = true;
+        return 1;
+    };
+    // SAFETY: Node is aligned by its PathKey, which precedes name.
+    unsafe { zero_aligned(&raw mut node.name) };
+    let length = unsafe { shim_dentry_name_len(dentry) } as usize;
+    if length >= MAX_PATH_LEN {
+        context.error = true;
+        return 1;
+    }
+
+    let name = unsafe { shim_dentry_name(dentry) };
+    if name.is_null() || unsafe { bpf_probe_read_kernel_str_bytes(name, &mut node.name) }.is_err() {
+        context.error = true;
+        return 1;
+    }
+
+    if let Some(anchor) = unsafe { PATH_ANCHORS.get(&node.id) } {
+        scratch.query.anchor = node.id;
+        // SAFETY: The fixed-size path follows an aligned PathKey.
+        unsafe { zero_aligned(&raw mut scratch.query.path) };
+        let mut prefix = PrefixContext {
+            scratch,
+            depth,
+            used: 0,
+            kind: context.kind,
+            writing: context.writing,
+            ancestor_write: context.ancestor_write,
+            error: false,
+        };
+        let result = unsafe {
+            bpf_loop(
+                depth as u32,
+                prefix_step as *const () as *mut c_void,
+                core::ptr::from_mut(&mut prefix).cast(),
+                0,
+            )
+        };
+        if result < 0 || prefix.error {
+            context.error = true;
+            return 1;
+        }
+
+        context.kind = prefix.kind;
+        context.ancestor_write = prefix.ancestor_write;
+
+        // The anchor's canonical prefix also gives audit records a pathname
+        // on mounted filesystems. Enforcement itself remains inode-relative.
+        // SAFETY: The target follows the aligned, fixed-size query.
+        unsafe { zero_aligned(&raw mut scratch.target) };
+        let copied = unsafe {
+            aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
+                scratch.target.as_mut_ptr().cast(),
+                MAX_PATH_LEN as u32,
+                anchor.path.as_ptr().cast(),
+            )
+        };
+        if copied <= 0 {
+            context.error = true;
+            return 1;
+        }
+
+        let mut pos = (copied as usize - 1).min(MAX_PATH_LEN - 1);
+        if pos > 0 && scratch.target[pos - 1] == b'/' {
+            pos -= 1;
+        }
+
+        let mut audit = AuditContext {
+            scratch,
+            depth,
+            pos,
+            error: false,
+        };
+        let result = unsafe {
+            bpf_loop(
+                depth as u32,
+                audit_step as *const () as *mut c_void,
+                core::ptr::from_mut(&mut audit).cast(),
+                0,
+            )
+        };
+        if result < 0 || audit.error {
+            context.error = true;
+            return 1;
+        }
+    }
+
+    let parent = unsafe { shim_dentry_d_parent(dentry) };
+    if parent == dentry {
+        context.finished = true;
+        return 1;
+    }
+
+    context.dentry = parent;
+    0
+}
+
 /// Walk VFS dentries, not user-supplied strings. At each immutable anchor, test
 /// every descendant prefix. New files/directories and replacement root inodes
 /// therefore need no asynchronous classification. Mount aliases share inodes.
 #[inline(never)]
-fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8 {
-    scratch.target = [0; MAX_PATH_LEN];
+fn classify(dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8 {
+    // SAFETY: The target follows the aligned, fixed-size query.
+    unsafe { zero_aligned(&raw mut scratch.target) };
     scratch.flags = 0;
 
     let initial = if dentry.is_null() {
@@ -130,169 +417,33 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
         unsafe { co_re::inode_id(shim_dentry_d_inode(dentry)) }
     };
 
-    let mut kind = initial
+    let kind = initial
         .and_then(|id| unsafe { PATH_CACHE.get(&id).copied() })
         .unwrap_or(PATH_NOT_PROTECTED);
-
-    let mut finished = false;
-    let mut ancestor_write = false;
-
-    for depth in 0..MAX_ANCESTRY {
-        if dentry.is_null() {
-            return PATH_ERROR;
-        }
-
-        let node = &mut scratch.nodes[depth];
-        let inode = unsafe { shim_dentry_d_inode(dentry) };
-        node.id = if inode.is_null() {
-            // A create/link destination can be a negative dentry. Its parents
-            // still need to be checked against the path rules.
-            PathKey::default()
-        } else if let Some(id) = co_re::inode_id(inode) {
-            id
-        } else {
-            return PATH_ERROR;
-        };
-        node.name = [0; MAX_PATH_LEN];
-        let length = unsafe { shim_dentry_name_len(dentry) } as usize;
-        if length >= MAX_PATH_LEN {
-            return PATH_ERROR;
-        }
-
-        let name = unsafe { shim_dentry_name(dentry) };
-        if name.is_null()
-            || unsafe { bpf_probe_read_kernel_str_bytes(name, &mut node.name) }.is_err()
-        {
-            return PATH_ERROR;
-        }
-
-        if let Some(anchor) = unsafe { PATH_ANCHORS.get(&node.id) } {
-            scratch.query.anchor = node.id;
-            scratch.query.path = [0; MAX_PATH_LEN];
-            let mut used = 0;
-
-            for step in 0..MAX_ANCESTRY {
-                if step >= depth {
-                    break;
-                }
-
-                let index = depth - step - 1;
-                if index >= MAX_ANCESTRY {
-                    return PATH_ERROR;
-                }
-
-                if step > 0 {
-                    if used >= MAX_PATH_LEN - 1 {
-                        break;
-                    }
-
-                    scratch.query.path[used] = b'/';
-                    used += 1;
-                }
-
-                let remaining = MAX_PATH_LEN - used;
-
-                let copied = unsafe {
-                    aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
-                        scratch.query.path.as_mut_ptr().add(used).cast(),
-                        remaining as u32,
-                        scratch.nodes[index].name.as_ptr().cast(),
-                    )
-                };
-                if copied <= 0 {
-                    return PATH_ERROR;
-                }
-
-                if copied as usize >= remaining {
-                    break;
-                }
-
-                used += copied as usize - 1;
-
-                if let Some(class) = unsafe { PATH_RULES.get(&scratch.query) } {
-                    if writing && step + 1 == depth && class & RULE_ANCESTOR != 0 {
-                        ancestor_write = true;
-                    }
-
-                    kind = stronger(kind, class & 3);
-                }
-            }
-
-            // The anchor's canonical prefix also gives audit records a pathname
-            // on mounted filesystems. Enforcement itself remains inode-relative.
-            scratch.target = [0; MAX_PATH_LEN];
-
-            let copied = unsafe {
-                aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
-                    scratch.target.as_mut_ptr().cast(),
-                    MAX_PATH_LEN as u32,
-                    anchor.path.as_ptr().cast(),
-                )
-            };
-            if copied <= 0 {
-                return PATH_ERROR;
-            }
-
-            let mut pos = (copied as usize - 1).min(MAX_PATH_LEN - 1);
-            if pos > 0 && scratch.target[pos - 1] == b'/' {
-                pos -= 1;
-            }
-
-            for step in 0..MAX_ANCESTRY {
-                if step >= depth {
-                    break;
-                }
-
-                let index = depth - step - 1;
-                if index >= MAX_ANCESTRY {
-                    return PATH_ERROR;
-                }
-
-                if pos < MAX_PATH_LEN - 1 {
-                    scratch.target[pos] = b'/';
-                    pos += 1;
-                }
-
-                if pos >= MAX_PATH_LEN - 1 {
-                    scratch.flags |= EVENT_PATH_TRUNCATED;
-                    break;
-                }
-
-                let remaining = MAX_PATH_LEN - pos;
-                let copied = unsafe {
-                    aya_ebpf::helpers::r#gen::bpf_probe_read_kernel_str(
-                        scratch.target.as_mut_ptr().add(pos).cast(),
-                        remaining as u32,
-                        scratch.nodes[index].name.as_ptr().cast(),
-                    )
-                };
-                if copied <= 0 {
-                    scratch.flags |= EVENT_PATH_TRUNCATED;
-                    break;
-                }
-
-                if copied as usize >= remaining {
-                    scratch.flags |= EVENT_PATH_TRUNCATED;
-                    break;
-                }
-
-                pos += copied as usize - 1;
-            }
-        }
-
-        let parent = unsafe { shim_dentry_d_parent(dentry) };
-        if parent == dentry {
-            finished = true;
-            break;
-        }
-
-        dentry = parent;
-    }
-
-    if !finished {
+    let mut context = WalkContext {
+        scratch,
+        dentry,
+        kind,
+        writing,
+        ancestor_write: false,
+        error: false,
+        finished: false,
+    };
+    // Synchronous helper callbacks avoid the verifier's path explosion from
+    // ordinary nested loops without reducing the ancestry/protection limits.
+    let result = unsafe {
+        bpf_loop(
+            MAX_ANCESTRY as u32,
+            walk_step as *const () as *mut c_void,
+            core::ptr::from_mut(&mut context).cast(),
+            0,
+        )
+    };
+    if result < 0 || context.error || !context.finished {
         return PATH_ERROR;
     }
 
+    let kind = context.kind;
     if kind != PATH_NOT_PROTECTED {
         if let Some(id) = initial {
             if PATH_CACHE.insert(&id, &kind, 0).is_err() {
@@ -305,7 +456,7 @@ fn classify(mut dentry: *mut dentry, scratch: &mut Scratch, writing: bool) -> u8
         scratch.flags |= EVENT_PATH_TRUNCATED;
     }
 
-    if ancestor_write {
+    if context.ancestor_write {
         PATH_CREDENTIAL
     } else {
         kind
@@ -383,8 +534,10 @@ fn permitted(required: u32) -> bool {
     }
 }
 
-#[inline(never)]
-fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
+// Keep the PathKey by reference: passing it by value would use six argument
+// words, and the verifier rejects the resulting LLVM stack argument.
+#[inline(always)]
+fn report(scratch: &Scratch, id: &PathKey, mask: u32, hook: u8, allowed: bool) {
     if let Some(mut record) = EVENTS.reserve::<DenyEvent>(0) {
         let task = co_re::current_task();
         let event = record.as_mut_ptr();
@@ -410,8 +563,10 @@ fn report(scratch: &Scratch, id: PathKey, mask: u32, hook: u8, allowed: bool) {
             (*event).timestamp = bpf_ktime_get_ns();
             (*event).comm = bpf_get_current_comm().unwrap_or([0; MAX_COMM_LEN]);
             (*event).path = scratch.target;
-            (*event).script = [0; MAX_PATH_LEN];
-            (*event).file = id;
+            // Use a raw pointer so the reserved ring buffer need not contain
+            // an initialized array. The event and script offset are aligned.
+            zero_aligned(&raw mut (*event).script);
+            (*event).file = *id;
 
             let exe = co_re::executable(task);
             if let Some(exe_id) = file_id(exe) {
@@ -521,7 +676,7 @@ fn enforce(dentry: *mut dentry, file: *mut file, mask: u32, hook: u8, pathname: 
             })
             .unwrap_or_default();
 
-        report(scratch, id, mask, hook, allowed);
+        report(scratch, &id, mask, hook, allowed);
     }
 
     if allowed { 0 } else { EACCES }
