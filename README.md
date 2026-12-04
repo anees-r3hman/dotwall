@@ -316,6 +316,7 @@ manual edits are not overwritten; reload them before making CLI changes.
 ## Development
 
 ```sh
+nix develop               # shell with nightly Rust, clang/libclang, bpf-linker, libbpf
 make test                 # unit, CLI, socket, and policy tests
 cargo fmt --all -- --check
 nix fmt -- --check .
@@ -323,6 +324,11 @@ nix flake check           # package build and NixOS module test
 nix build .#dotwall
 nix run .#dotwall -- --help
 ```
+
+The dev shell sets `LIBCLANG_PATH`, `CLANG`, and `LIBBPF_INCLUDE`, so the eBPF
+build (`cargo xtask build-ebpf`, also run by `make build`) works without a system
+libclang installation. It does not replace `rustup`: the xtask still invokes
+`rustup run nightly`, so a rustup-managed nightly toolchain must be installed.
 
 The live enforcement test requires root, BPF LSM, tracefs, and a freshly built
 eBPF object. Run it only on a disposable compatible host:

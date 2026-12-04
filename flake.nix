@@ -30,16 +30,19 @@
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
         };
+      # Keep the Rust LLVM major and llvmPackages in package.nix in sync.
+      rustToolchainFor =
+        system:
+        (pkgsFor system).rust-bin.nightly."2026-10-26".minimal.override {
+          extensions = [ "rust-src" ];
+        };
     in
     {
       packages = forAllSystems (
         system:
         let
           pkgs = pkgsFor system;
-          # Keep the Rust LLVM major and llvmPackages in package.nix in sync.
-          rustToolchain = pkgs.rust-bin.nightly."2026-10-26".minimal.override {
-            extensions = [ "rust-src" ];
-          };
+          rustToolchain = rustToolchainFor system;
           dotwall = pkgs.callPackage ./packaging/nix/package.nix {
             craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
           };
@@ -47,6 +50,36 @@
         {
           inherit dotwall;
           default = dotwall;
+        }
+      );
+
+      # Development shell for the non-Nix build path (e.g. `cargo xtask
+      # build-ebpf` / `make build`). The package build already sets these in
+      # package.nix; this exposes the same tools and env vars to a plain shell
+      # so bindgen can find libclang and the C shims can be compiled.
+      devShells = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+          llvmPackages = pkgs.llvmPackages_23;
+          bpfLinker = pkgs.bpf-linker.override {
+            llvmPackagesForLinker = llvmPackages;
+          };
+        in
+        {
+          default = pkgs.mkShell {
+            nativeBuildInputs = [
+              bpfLinker
+              (rustToolchainFor system)
+              llvmPackages.clang
+              llvmPackages.libclang
+              pkgs.libbpf
+              pkgs.pkg-config
+            ];
+            CLANG = "${llvmPackages.clang-unwrapped}/bin/clang";
+            LIBCLANG_PATH = "${pkgs.lib.getLib llvmPackages.libclang}/lib";
+            LIBBPF_INCLUDE = "${pkgs.lib.getDev pkgs.libbpf}/include";
+          };
         }
       );
 
