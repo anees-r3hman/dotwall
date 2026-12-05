@@ -52,8 +52,7 @@ dotwall is licensed under the [MIT License](LICENSE).
   these automatically.
 
 dotwall supplements, but does not replace, mandatory access control or a
-sandbox. See [docs/userspace.md](docs/userspace.md) for the enforcement
-boundaries and known limitations.
+sandbox.
 
 ## Installation
 
@@ -105,9 +104,7 @@ Import the module and enable the service:
 
 The module checks the kernel version and LSM configuration, installs both
 commands, seeds a root-owned configuration under `/var/lib/dotwall/config`,
-creates private state and log directories, and configures logrotate. See
-[docs/nixos.md](docs/nixos.md) for module options, custom policies, and
-registration details.
+creates private state and log directories, and configures logrotate.
 
 ### Manual build and install
 
@@ -308,7 +305,7 @@ Important configuration rules:
   (or at least not writable by group/other users). Its parent directories and
   resolved ancestors must be root-owned and not writable by other users.
 - On NixOS, use `services.dotwall.initialConfig` instead of editing a
-  store-backed file directly. See [docs/nixos.md](docs/nixos.md).
+  store-backed file directly.
 
 Changing `registrations` through `dotwall-ctl` rewrites the YAML file. Pending
 manual edits are not overwritten; reload them before making CLI changes.
