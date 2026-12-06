@@ -333,6 +333,16 @@ checks do not require root or load eBPF programs.
 
 ### Live enforcement in QEMU
 
+On an x86-64 Linux host,
+[`scripts/qemu-live-enforcement.sh`](scripts/qemu-live-enforcement.sh) boots a
+disposable guest from the host kernel and tests both tmpfs and Btrfs.
+It needs the development toolchain, QEMU, `jq`, `btrfs-progs`, `cpio`, `kmod`,
+`util-linux`, binutils, and a statically linked BusyBox with `sh`. Set `BUSYBOX`
+to the executable path if it is not on `PATH`. The script uses
+`/run/current-system/kernel` or the matching `/boot/vmlinuz-*` by default; set
+`KERNEL_IMAGE` to override the image path. Set `QEMU_MEMORY` to override the
+default 4 GiB of guest RAM.
+
 Use a disposable Linux guest. This example boots an existing guest disk image
 with a temporary overlay:
 
