@@ -66,14 +66,15 @@ impl<M: Maps> State<M> {
             .map(String::into_bytes);
 
         let new = policy::snapshot(&config, &self.daemon_path)?;
-        policy::apply(&mut self.maps, &self.snapshot, &new)?;
+        policy::apply(&mut self.maps, &new)?;
         if persist
             && let Err(error) = self
                 .check_revision()
                 .and_then(|_| config.save(&self.config_path))
         {
-            policy::apply(&mut self.maps, &new, &self.snapshot)
-                .context("configuration save failed and map rollback failed")?;
+            self.maps.restore(&self.snapshot).with_context(|| {
+                format!("configuration save failed: {error:#}; map rollback failed")
+            })?;
             return Err(error);
         }
 
@@ -249,7 +250,7 @@ impl<M: Maps> State<M> {
         let mut new = self.snapshot.clone();
         policy::refresh_paths(&mut new, &self.config)?;
         new.entries.retain(registration_still_valid);
-        policy::apply(&mut self.maps, &self.snapshot, &new)?;
+        policy::apply(&mut self.maps, &new)?;
         self.snapshot = new;
 
         let dropped = self.maps.dropped_events()?;

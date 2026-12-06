@@ -152,33 +152,29 @@ fn collect_trust_entries(result: &mut Snapshot, config: &Config, epoch: u64) -> 
 }
 
 pub trait Maps: Send {
-    /// Backends disable enforcement decisions before writes and reenable only
-    /// after the complete snapshot is installed. A failed restoration stays deny-all.
+    /// Build and publish a new policy while readers use the current one.
+    /// A failed installation leaves the current policy active.
     fn replace(&mut self, snapshot: &Snapshot) -> Result<()>;
+
+    /// Restore the previous policy after a successful replacement when saving
+    /// the configuration fails. No other replacement may intervene.
+    fn restore(&mut self, snapshot: &Snapshot) -> Result<()> {
+        self.replace(snapshot)
+    }
+
     fn tracked_path(&self, pid: u32) -> Result<Option<PathBuf>>;
     fn dropped_events(&self) -> Result<u64> {
         Ok(0)
     }
 }
 
-pub fn apply(maps: &mut impl Maps, old: &Snapshot, new: &Snapshot) -> Result<()> {
-    if let Err(error) = maps.replace(new) {
-        if let Err(restore) = maps.replace(old) {
-            bail!(
-                "policy update failed: {error:#}; rollback failed, enforcement remains fail-closed: {restore:#}"
-            );
-        }
-
-        return Err(error).context("policy update failed; previous policy restored");
-    }
-
-    Ok(())
+pub fn apply(maps: &mut impl Maps, new: &Snapshot) -> Result<()> {
+    maps.replace(new).context("policy update failed")
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use dotwall_common::PATH_CONFIG;
 
     #[derive(Default)]
     pub struct FakeMaps {
@@ -188,7 +184,6 @@ pub(crate) mod tests {
 
     impl Maps for FakeMaps {
         fn replace(&mut self, snapshot: &Snapshot) -> Result<()> {
-            self.snapshot = Snapshot::default();
             if std::mem::take(&mut self.fail_once) {
                 bail!("injected failure");
             }
@@ -201,38 +196,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn failure_restores_old_snapshot() {
-        let old = Snapshot {
-            paths: BTreeMap::from([((1, 2), PATH_CONFIG)]),
-            ..Snapshot::default()
-        };
-        let mut maps = FakeMaps {
-            snapshot: old.clone(),
-            fail_once: true,
-        };
-        assert!(apply(&mut maps, &old, &Snapshot::default()).is_err());
-        assert_eq!(maps.snapshot.paths, old.paths);
-    }
-
-    #[test]
-    fn rollback_failure_is_reported_without_further_updates() {
+    fn failed_update_does_not_republish_policy() {
         struct FailingMaps(usize);
         impl Maps for FailingMaps {
             fn replace(&mut self, _: &Snapshot) -> Result<()> {
                 self.0 += 1;
-                bail!("injected failure {}", self.0)
+                bail!("injected failure")
             }
             fn tracked_path(&self, _: u32) -> Result<Option<PathBuf>> {
                 Ok(None)
             }
         }
         let mut maps = FailingMaps(0);
-        let error = apply(&mut maps, &Snapshot::default(), &Snapshot::default()).unwrap_err();
-        assert_eq!(maps.0, 2);
-        assert!(
-            error
-                .to_string()
-                .contains("rollback failed, enforcement remains fail-closed")
-        );
+        let error = apply(&mut maps, &Snapshot::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("injected failure"));
+        assert_eq!(maps.0, 1);
     }
 }

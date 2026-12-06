@@ -4,7 +4,9 @@
 
 use dotwall::{
     config::Config,
-    protocol::{Access, EntryType, Request, Response},
+    kernel::Kernel,
+    policy::{self, Maps},
+    protocol::{Access, EntryType, Registration, Request, Response},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -429,7 +431,80 @@ async fn live_enforcement() {
 }
 
 #[test]
-#[ignore = "internal child probe; only invoked by live_enforcement"]
+#[ignore = "requires root, BPF LSM, tracefs, and freshly built eBPF object; run on a disposable host"]
+fn live_policy_replacement() {
+    assert_eq!(unsafe { libc::geteuid() }, 0);
+    let parent = std::env::var_os("DOTWALL_TEST_ROOT").unwrap_or_else(|| "/run".into());
+    let fixtures = tempfile::tempdir_in(parent).unwrap();
+    let root = fs::canonicalize(fixtures.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let credentials = root.join("credentials");
+    fs::create_dir(&credentials).unwrap();
+
+    let probe = root.join("probe");
+    let untrusted = root.join("untrusted");
+    let binary = std::env::current_exe().unwrap();
+    for target in [&probe, &untrusted] {
+        fs::copy(&binary, target).unwrap();
+        fs::set_permissions(target, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let config = Config {
+        credential_paths: vec![credentials.to_str().unwrap().into()],
+        config_paths: Vec::new(),
+        interpreters: Vec::new(),
+        registrations: vec![Registration {
+            path: probe.clone(),
+            uid: TEST_UID,
+            access: Access::Read,
+            entry_type: EntryType::Binary,
+            hash: None,
+        }],
+        ..Config::default()
+    };
+    let snapshot = policy::snapshot(&config, &binary).unwrap();
+    let object = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/ebpf/dotwall-ebpf.bpf.o");
+    let (mut kernel, mut maps, _events) = Kernel::load(&object).unwrap();
+    maps.replace(&snapshot).unwrap();
+    kernel.attach().unwrap();
+
+    // The original snapshot cannot seed this alias. Its protection comes
+    // from a path-rule lookup, and reinstalling the same rules must keep it.
+    let key = credentials.join("key");
+    let alias = root.join("alias");
+    fs::write(&key, "fixture\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&key, &alias).unwrap();
+    invoke(&untrusted, "read", &key, true, None);
+    maps.replace(&snapshot).unwrap();
+    invoke(&untrusted, "read", &alias, true, None);
+    invoke(&probe, "read", &alias, false, None);
+
+    // A writable open revokes the registration without changing the version.
+    drop(OpenOptions::new().write(true).open(&probe).unwrap());
+    let assert_revoked = || {
+        let error = Command::new(&probe)
+            .arg("--list")
+            .uid(TEST_UID)
+            .gid(TEST_UID)
+            .output()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    };
+    assert_revoked();
+    maps.replace(&snapshot).unwrap();
+    assert_revoked();
+
+    let refreshed = policy::snapshot(&config, &binary).unwrap();
+    maps.replace(&refreshed).unwrap();
+    invoke(&probe, "read", &alias, false, None);
+    maps.restore(&snapshot).unwrap();
+    assert_revoked();
+    invoke(&untrusted, "read", &alias, true, None);
+}
+
+#[test]
+#[ignore = "internal child probe; only invoked by the live tests"]
 fn enforcement_probe() {
     let op = std::env::var("DOTWALL_TEST_OP").expect("probe only runs under the live test");
     let path = PathBuf::from(std::env::var_os("DOTWALL_TEST_PATH").unwrap());

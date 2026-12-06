@@ -1,7 +1,6 @@
 mod btf;
 
 use std::{
-    borrow::BorrowMut,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -10,12 +9,12 @@ use std::{
 use anyhow::{Context, Result};
 use aya::{
     Btf, Ebpf, EbpfLoader, Pod,
-    maps::{Array, HashMap, Map, MapData, PerCpuArray, RingBuf},
+    maps::{HashMap, Map, MapData, MapError, PerCpuArray, RingBuf},
     programs::{Lsm, TracePoint},
 };
 use dotwall_common::{
-    POLICY_LOG_ACCESS, PathAnchor, PathKey, PathRuleKey, PolicyState, ProcessIdentity, TrustEntry,
-    TrustKey,
+    AliasKey, FileEpochs, MAX_INODES, POLICY_LOG_ACCESS, PathAnchor, PathKey, PathRuleKey,
+    PolicyState, ProcessIdentity, RevocationKey, SlotKey, TrustEntry, TrustKey,
 };
 
 use crate::{
@@ -29,17 +28,27 @@ pub struct Kernel {
     _logger: Option<aya_log::EbpfLogger>,
 }
 pub struct BpfMaps {
-    trust: HashMap<MapData, TrustKey, TrustEntry>,
-    paths: HashMap<MapData, PathKey, u8>,
-    anchors: HashMap<MapData, PathKey, PathAnchor>,
-    rules: HashMap<MapData, PathRuleKey, u8>,
-    interpreters: HashMap<MapData, PathKey, dotwall_common::FileVersion>,
-    epochs: HashMap<MapData, PathKey, u64>,
+    /// The published generation selects one of two slots in each policy map.
+    trust: HashMap<MapData, SlotKey<TrustKey>, TrustEntry>,
+    paths: HashMap<MapData, SlotKey<PathKey>, u8>,
+    anchors: HashMap<MapData, SlotKey<PathKey>, PathAnchor>,
+    rules: HashMap<MapData, SlotKey<PathRuleKey>, u8>,
+    interpreters: HashMap<MapData, SlotKey<PathKey>, dotwall_common::FileVersion>,
+    epochs: HashMap<MapData, PathKey, FileEpochs>,
+    policy_epochs: [BTreeMap<PathKey, u64>; 2],
     processes: HashMap<MapData, u32, ProcessIdentity>,
-    state: Array<MapData, PolicyState>,
+    state: HashMap<MapData, u32, PolicyState>,
     dropped: PerCpuArray<MapData, u64>,
-    generation: u64,
-    revocations: Revocations,
+    active: PolicyState,
+    previous: Option<PolicyState>,
+    revocations: HashMap<MapData, RevocationKey, u8>,
+    aliases: HashMap<MapData, AliasKey, u8>,
+    alias_policies: [Option<AliasPolicy>; 2],
+}
+
+struct AliasPolicy {
+    rules: BTreeMap<PathRuleKey, u8>,
+    anchors: BTreeMap<PathKey, PathAnchor>,
 }
 
 fn take_map(ebpf: &mut Ebpf, name: &str) -> Result<Map> {
@@ -47,13 +56,37 @@ fn take_map(ebpf: &mut Ebpf, name: &str) -> Result<Map> {
         .with_context(|| format!("eBPF object is missing map {name}; rebuild the object"))
 }
 
-fn clear<T: BorrowMut<MapData>, K: Pod, V: Pod>(map: &mut HashMap<T, K, V>) -> Result<()> {
-    let keys: Vec<_> = map.keys().collect::<std::result::Result<_, _>>()?;
-
-    for key in keys {
-        map.remove(&key)?;
+fn remove_if_present<K: Pod, V: Pod>(map: &mut HashMap<MapData, K, V>, key: &K) -> Result<()> {
+    match map.remove(key) {
+        Err(MapError::SyscallError(error))
+            if error.io_error.raw_os_error() == Some(libc::ENOENT) =>
+        {
+            Ok(())
+        }
+        result => Ok(result?),
     }
+}
 
+fn build_slot<'a, K: Pod, V: Pod>(
+    map: &mut HashMap<MapData, SlotKey<K>, V>,
+    slot: usize,
+    entries: impl Iterator<Item = (K, &'a V)>,
+) -> Result<()>
+where
+    SlotKey<K>: Pod,
+{
+    let keys = map
+        .keys()
+        .filter(|key| key.as_ref().ok().is_none_or(|key| key.slot == slot as u64))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // Only userspace inserts into these maps, but inode cleanup may remove a
+    // key during iteration or before the delete syscall.
+    for key in keys {
+        remove_if_present(map, &key)?;
+    }
+    for (key, value) in entries {
+        map.insert(SlotKey::new(key, slot), value, 0)?;
+    }
     Ok(())
 }
 
@@ -91,16 +124,20 @@ impl Kernel {
 
         let maps = BpfMaps {
             trust: HashMap::try_from(take_map(&mut ebpf, "trust_db")?)?,
-            paths: HashMap::try_from(take_map(&mut ebpf, "path_cache")?)?,
+            paths: HashMap::try_from(take_map(&mut ebpf, "path_seeds")?)?,
             anchors: HashMap::try_from(take_map(&mut ebpf, "path_anchors")?)?,
             rules: HashMap::try_from(take_map(&mut ebpf, "path_rules")?)?,
             interpreters: HashMap::try_from(take_map(&mut ebpf, "interpreters")?)?,
             epochs: HashMap::try_from(take_map(&mut ebpf, "file_epochs")?)?,
+            policy_epochs: Default::default(),
             processes: HashMap::try_from(take_map(&mut ebpf, "pid_to_script")?)?,
-            state: Array::try_from(take_map(&mut ebpf, "policy_state")?)?,
+            state: HashMap::try_from(take_map(&mut ebpf, "policy_state")?)?,
             dropped: PerCpuArray::try_from(take_map(&mut ebpf, "dropped_events")?)?,
-            generation: 0,
-            revocations: Revocations::default(),
+            active: PolicyState::default(),
+            previous: None,
+            revocations: HashMap::try_from(take_map(&mut ebpf, "revocations")?)?,
+            aliases: HashMap::try_from(take_map(&mut ebpf, "path_aliases")?)?,
+            alias_policies: [None, None],
         };
 
         let events = RingBuf::try_from(take_map(&mut ebpf, "deny_events")?)?;
@@ -178,110 +215,189 @@ impl Kernel {
     }
 }
 
-/// File-wide revocation tombstones, keyed by inode rather than registration UID.
-/// Zeroed kernel epochs must survive reinstalling the same snapshot, including
-/// rollback. A fresh explicit registration/reload epoch can authorize the file.
-#[derive(Default)]
-struct Revocations {
-    epochs: BTreeMap<PathKey, u64>,
-}
-
-impl Revocations {
-    fn retain_registered(&mut self, current: &[(TrustKey, TrustEntry)], next: &Snapshot) {
-        self.epochs.retain(|id, _| {
-            current.iter().any(|(key, _)| key.file == *id)
-                || next.entries.keys().any(|key| key.file == *id)
-        });
+impl BpfMaps {
+    fn next_generation(&self) -> Result<u64> {
+        self.active
+            .generation
+            .checked_add(1)
+            .context("policy generation exhausted")
     }
 
-    fn record(&mut self, file: PathKey, epoch: u64) {
-        self.epochs.insert(file, epoch);
-    }
-
-    fn effective_epoch(&self, file: &PathKey, epoch: u64) -> u64 {
-        if self.epochs.get(file) == Some(&epoch) {
-            0
-        } else {
-            epoch
+    fn prune_aliases(&mut self) -> Result<()> {
+        // Concurrent inode cleanup can make iteration revisit earlier keys.
+        // Limit the work per replacement; keys from old rules are ignored.
+        let generation = self.active.alias_generation;
+        let keys = self
+            .aliases
+            .keys()
+            .take(2 * MAX_INODES)
+            .filter(|key| {
+                key.as_ref()
+                    .ok()
+                    .is_none_or(|key| key.generation != generation)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for key in keys {
+            remove_if_present(&mut self.aliases, &key)?;
         }
+        Ok(())
+    }
+
+    fn prepare_epochs(&mut self, next: &BTreeMap<PathKey, u64>) -> Result<()> {
+        let active = &self.policy_epochs[self.active.slot()];
+        let keys = self
+            .epochs
+            .keys()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for file in keys {
+            if !active.contains_key(&file) && !next.contains_key(&file) {
+                self.epochs.remove(&file)?;
+            }
+        }
+
+        let keys = self
+            .revocations
+            .keys()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for key in keys {
+            if active.get(&key.file) != Some(&key.epoch) && next.get(&key.file) != Some(&key.epoch)
+            {
+                self.revocations.remove(&key)?;
+            }
+        }
+
+        // Hooks only set existing tombstones. Never reset an epoch that was
+        // revoked by the kernel, even if it is also in the staged policy.
+        for (&file, &epoch) in next {
+            let key = RevocationKey { file, epoch };
+            match self.revocations.get(&key, 0) {
+                Ok(_) => (),
+                Err(MapError::KeyNotFound) => self.revocations.insert(key, 0, 0)?,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Replace each inode's pair atomically so the active epoch remains
+        // discoverable throughout the build, including failed replacements.
+        let mut tracked = BTreeMap::<_, FileEpochs>::new();
+        for (&file, &epoch) in active {
+            tracked.entry(file).or_default().active = epoch;
+        }
+        for (&file, &epoch) in next {
+            tracked.entry(file).or_default().staged = epoch;
+        }
+        for (file, epochs) in tracked {
+            if !self
+                .epochs
+                .get(&file, 0)
+                .is_ok_and(|current| current == epochs)
+            {
+                self.epochs.insert(file, epochs, 0)?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl Maps for BpfMaps {
-    /// Gate non-root decisions before touching policy maps. The generation also
-    /// rejects in-flight decisions spanning an update; readiness is published
-    /// only after complete population. Errors after gating leave readiness off
-    /// until policy::apply restores a complete snapshot (or stays fail-closed).
+    /// Install a new policy generation. The new maps are built into the set
+    /// the committed generation is not using, so readers keep enforcing the
+    /// active, complete policy until the single state update commits the new
+    /// generation; access is never denied during the build. Errors before
+    /// the commit leave the active policy in place.
     fn replace(&mut self, snapshot: &Snapshot) -> Result<()> {
-        self.generation = self.generation.wrapping_add(1);
-        self.state.set(
-            0,
-            PolicyState {
-                generation: self.generation,
-                ready: 0,
-                flags: 0,
+        let generation = self.next_generation()?;
+        let slot = (generation % 2) as usize;
+        let same_rules = self.alias_policies[self.active.slot()]
+            .as_ref()
+            .is_some_and(|policy| {
+                policy.rules == snapshot.rules && policy.anchors == snapshot.anchors
+            });
+        let next = PolicyState {
+            generation,
+            alias_generation: if same_rules {
+                self.active.alias_generation
+            } else {
+                generation
             },
-            0,
-        )?;
-        let current: Vec<_> = self.trust.iter().collect::<std::result::Result<_, _>>()?;
-        self.revocations.retain_registered(&current, snapshot);
-        for (key, entry) in current {
-            if self.epochs.get(&key.file, 0).is_ok_and(|epoch| epoch == 0) {
-                self.revocations.record(key.file, entry.epoch);
-            }
-        }
-        // Only policy maps are cleared. Process identities and loss counters
-        // survive rescans/replacements; their epochs are validated on lookup.
-        clear(&mut self.trust)?;
-        clear(&mut self.paths)?;
-        clear(&mut self.rules)?;
-        clear(&mut self.anchors)?;
-        clear(&mut self.interpreters)?;
-        clear(&mut self.epochs)?;
-        for (key, value) in &snapshot.entries {
-            self.trust.insert(key, value, 0)?;
-            self.epochs.insert(
-                key.file,
-                self.revocations.effective_epoch(&key.file, value.epoch),
-                0,
-            )?;
-        }
-        for ((device, inode), value) in &snapshot.paths {
-            self.paths.insert(
-                PathKey {
-                    device: *device,
-                    inode: *inode,
-                },
-                value,
-                0,
-            )?;
-        }
-        for (key, value) in &snapshot.rules {
-            self.rules.insert(key, value, 0)?;
-        }
-        for (key, value) in &snapshot.anchors {
-            self.anchors.insert(key, value, 0)?;
-        }
-        for (key, value) in &snapshot.interpreters {
-            self.interpreters.insert(key, value, 0)?;
-        }
-        self.state.set(
-            0,
-            PolicyState {
-                generation: self.generation,
-                ready: 1,
-                flags: if snapshot.log_access {
-                    POLICY_LOG_ACCESS
-                } else {
-                    0
-                },
+            previous_alias_generation: self.active.alias_generation,
+            flags: if snapshot.log_access {
+                POLICY_LOG_ACCESS
+            } else {
+                0
             },
-            0,
+            _pad: 0,
+        };
+        self.previous = None;
+        let epochs = snapshot
+            .entries
+            .iter()
+            .map(|(key, entry)| (key.file, entry.epoch))
+            .collect();
+        self.prepare_epochs(&epochs)?;
+        self.prune_aliases()?;
+        // Build the new generation into the set the active generation is not
+        // using; the active maps are untouched while readers enforce under
+        // the previous generation. Only policy maps are rewritten. Process
+        // identities and loss counters survive rescans/replacements; their
+        // epochs are validated on lookup.
+        build_slot(
+            &mut self.trust,
+            slot,
+            snapshot.entries.iter().map(|(&key, value)| (key, value)),
         )?;
+        build_slot(
+            &mut self.paths,
+            slot,
+            snapshot
+                .paths
+                .iter()
+                .map(|(&(device, inode), value)| (PathKey { device, inode }, value)),
+        )?;
+        build_slot(
+            &mut self.rules,
+            slot,
+            snapshot.rules.iter().map(|(&key, value)| (key, value)),
+        )?;
+        build_slot(
+            &mut self.anchors,
+            slot,
+            snapshot.anchors.iter().map(|(&key, value)| (key, value)),
+        )?;
+        build_slot(
+            &mut self.interpreters,
+            slot,
+            snapshot
+                .interpreters
+                .iter()
+                .map(|(&key, value)| (key, value)),
+        )?;
+        // Commit atomically: the state update is the single point where the
+        // new generation becomes visible to readers.
+        self.state.insert(0, next, 0)?;
+        self.policy_epochs[slot] = epochs;
+        self.alias_policies[slot] = Some(AliasPolicy {
+            rules: snapshot.rules.clone(),
+            anchors: snapshot.anchors.clone(),
+        });
+        self.previous = (self.active.generation != 0).then_some(self.active);
+        self.active = next;
+        Ok(())
+    }
+
+    fn restore(&mut self, _: &Snapshot) -> Result<()> {
+        let mut previous = self.previous.context("no previous policy to restore")?;
+        // Switching back still publishes a fresh generation for in-flight
+        // readers. The old slot and its live revocations remain available.
+        previous.generation = self.next_generation()?;
+        previous.previous_alias_generation = self.active.alias_generation;
+        self.state.insert(0, previous, 0)?;
+        self.active = previous;
+        self.previous = None;
         Ok(())
     }
 
     fn tracked_path(&self, pid: u32) -> Result<Option<PathBuf>> {
+        let slot = self.active.slot();
         let record = match self.processes.get(&pid, 0) {
             Ok(record) => record,
             Err(aya::maps::MapError::KeyNotFound) => return Ok(None),
@@ -289,7 +405,11 @@ impl Maps for BpfMaps {
         };
         let metadata = fs::metadata(format!("/proc/{pid}/exe"))?;
         if path_key(&metadata) != record.executable
-            || self.interpreters.get(&record.executable, 0).ok() != Some(version(&metadata))
+            || self
+                .interpreters
+                .get(&SlotKey::new(record.executable, slot), 0)
+                .ok()
+                != Some(version(&metadata))
             || process::start_ticks(pid)? != process::ns_to_ticks(record.start_time)?
         {
             return Ok(None);
@@ -300,10 +420,16 @@ impl Maps for BpfMaps {
             uid: status_uid,
             _pad: 0,
         };
-        if let Ok(entry) = self.trust.get(&key, 0)
+        if let Ok(entry) = self.trust.get(&SlotKey::new(key, slot), 0)
             && entry.epoch == record.epoch
             && entry.version == record.version
-            && self.epochs.get(&key.file, 0)? == record.epoch
+            && self.revocations.get(
+                &RevocationKey {
+                    file: key.file,
+                    epoch: record.epoch,
+                },
+                0,
+            )? == 0
         {
             return Ok(Some(process::decode_path(&entry.path)));
         }
@@ -312,84 +438,5 @@ impl Maps for BpfMaps {
 
     fn dropped_events(&self) -> Result<u64> {
         Ok(self.dropped.get(&0, 0)?.iter().copied().sum())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(epoch: u64) -> TrustEntry {
-        TrustEntry {
-            uid: 1000,
-            access: dotwall_common::ACCESS_READ,
-            path: [0; dotwall_common::MAX_PATH_LEN],
-            entry_type: dotwall_common::TYPE_SCRIPT,
-            _pad: [0; 7],
-            version: dotwall_common::FileVersion::default(),
-            hash: [0; dotwall_common::HASH_LEN],
-            epoch,
-        }
-    }
-
-    #[test]
-    fn revocations_survive_rescan_and_old_snapshot_rollback() {
-        let file = PathKey {
-            device: 1,
-            inode: 2,
-        };
-        let key = TrustKey {
-            file,
-            uid: 1000,
-            _pad: 0,
-        };
-        let old = Snapshot {
-            entries: BTreeMap::from([(key, entry(10))]),
-            ..Snapshot::default()
-        };
-        let mut revocations = Revocations::default();
-        revocations.record(file, 10);
-        revocations.retain_registered(&[(key, entry(10))], &old);
-        assert_eq!(revocations.effective_epoch(&file, 10), 0);
-        assert_eq!(revocations.effective_epoch(&file, 11), 11);
-        // Installing a new epoch does not erase the old tombstone: rollback
-        // must still refuse the formerly revoked grant.
-        revocations.retain_registered(&[(key, entry(11))], &old);
-        assert_eq!(revocations.effective_epoch(&file, 10), 0);
-    }
-
-    #[test]
-    fn revocations_are_pruned_only_when_absent_from_both_snapshots() {
-        let current_file = PathKey {
-            device: 1,
-            inode: 1,
-        };
-        let next_file = PathKey {
-            device: 1,
-            inode: 2,
-        };
-        let removed_file = PathKey {
-            device: 1,
-            inode: 3,
-        };
-        let key = |file| TrustKey {
-            file,
-            uid: 1000,
-            _pad: 0,
-        };
-        let mut revocations = Revocations::default();
-        for file in [current_file, next_file, removed_file] {
-            revocations.record(file, 10);
-        }
-        let next = Snapshot {
-            entries: BTreeMap::from([(key(next_file), entry(10))]),
-            ..Snapshot::default()
-        };
-        revocations.retain_registered(&[(key(current_file), entry(10))], &next);
-        assert_eq!(revocations.effective_epoch(&current_file, 10), 0);
-        assert_eq!(revocations.effective_epoch(&next_file, 10), 0);
-        assert_eq!(revocations.effective_epoch(&removed_file, 10), 10);
-        revocations.retain_registered(&[], &Snapshot::default());
-        assert!(revocations.epochs.is_empty());
     }
 }

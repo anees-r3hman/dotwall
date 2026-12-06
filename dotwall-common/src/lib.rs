@@ -128,8 +128,55 @@ pub struct ProcessIdentity {
 #[derive(Clone, Copy, Default)]
 pub struct PolicyState {
     pub generation: u64,
-    pub ready: u32,
+    pub alias_generation: u64,
+    pub previous_alias_generation: u64,
     pub flags: u32,
+    pub _pad: u32,
+}
+
+impl PolicyState {
+    #[inline(always)]
+    pub const fn slot(&self) -> usize {
+        (self.generation % 2) as usize
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SlotKey<K> {
+    pub key: K,
+    pub slot: u64,
+}
+
+impl<K> SlotKey<K> {
+    #[inline(always)]
+    pub const fn new(key: K, slot: usize) -> Self {
+        Self {
+            key,
+            slot: slot as u64,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AliasKey {
+    pub file: PathKey,
+    pub generation: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RevocationKey {
+    pub file: PathKey,
+    pub epoch: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileEpochs {
+    pub active: u64,
+    pub staged: u64,
 }
 
 #[repr(C)]
@@ -201,6 +248,19 @@ unsafe impl aya::Pod for PathAnchor {}
 unsafe impl aya::Pod for ProcessIdentity {}
 #[cfg(feature = "aya")]
 unsafe impl aya::Pod for PolicyState {}
+// These three key types are eight-byte aligned and have no trailing padding.
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for SlotKey<PathKey> {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for SlotKey<PathRuleKey> {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for SlotKey<TrustKey> {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for AliasKey {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for RevocationKey {}
+#[cfg(feature = "aya")]
+unsafe impl aya::Pod for FileEpochs {}
 
 #[cfg(test)]
 mod tests {

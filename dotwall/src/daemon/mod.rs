@@ -27,7 +27,7 @@ use crate::{
     config::Config,
     events::History,
     kernel::Kernel,
-    policy::{self, Maps, Snapshot},
+    policy::{self, Maps},
     protocol::Request,
 };
 
@@ -90,7 +90,7 @@ pub async fn run(
     // helper would prematurely release its lock and remove the socket.
     let (listener, _socket_guard) = SocketGuard::bind(socket)?;
     let (mut kernel, mut maps, ring) = Kernel::load(&ebpf_path)?;
-    policy::apply(&mut maps, &Snapshot::default(), &snapshot)?;
+    policy::apply(&mut maps, &snapshot)?;
 
     // Keep load/apply, signal registration, and attachment in this order.
     let mut signals = Signals::install()?;
