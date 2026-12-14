@@ -1,0 +1,5 @@
+dotwall (@VERSION@) unstable; urgency=medium
+
+  * Build from the upstream source tree.
+
+ -- Anees Rehman <anees.r3hman@gmail.com>  @DATE@

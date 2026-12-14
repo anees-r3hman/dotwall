@@ -1,7 +1,7 @@
 PREFIX ?= /usr
 DESTDIR ?=
 
-.PHONY: build test install
+.PHONY: build test install deb
 build:
 	cargo xtask build-ebpf
 	cargo build -p dotwall --release
@@ -19,3 +19,6 @@ install:
 	chmod 0644 "$(DESTDIR)$(PREFIX)/lib/systemd/system/dotwall.service"
 	install -m 0644 packaging/dotwall.logrotate "$(DESTDIR)/etc/logrotate.d/dotwall"
 	if [ ! -e "$(DESTDIR)/etc/dotwall/config" ]; then install -m 0600 config.example.yaml "$(DESTDIR)/etc/dotwall/config"; fi
+
+deb:
+	packaging/debian/build.sh

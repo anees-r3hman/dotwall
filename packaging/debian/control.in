@@ -1,0 +1,22 @@
+Package: dotwall
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Anees Rehman <anees.r3hman@gmail.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: init-system-helpers, @SHLIB_DEPENDS@
+Recommends: logrotate, libnotify-bin
+Section: admin
+Priority: optional
+Homepage: https://gitlab.com/rehman.anees/dotwall
+Description: eBPF LSM credential protection daemon
+ dotwall prevents untrusted programs from reading SSH/GPG keys and cloud
+ credentials, or from modifying user configuration files. It registers
+ trusted executables by inode and UID and enforces a trust-based policy at
+ the kernel level using eBPF LSM hooks.
+ .
+ The package installs the dotwall daemon, the dotwall-ctl control client,
+ the matching eBPF object, a systemd unit, and an initial configuration.
+ .
+ dotwall requires Linux 6.16 or newer with CONFIG_BPF_LSM, BTF, tracefs,
+ and "bpf" in the active LSM list. Review /etc/dotwall/config before
+ enabling the service.

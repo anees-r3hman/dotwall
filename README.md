@@ -106,6 +106,37 @@ The module checks the kernel version and LSM configuration, installs both
 commands, seeds a root-owned configuration under `/var/lib/dotwall/config`,
 creates private state and log directories, and configures logrotate.
 
+### Debian and Ubuntu packages
+
+`make deb` builds a binary package for the host architecture from the current
+checkout. Install `dpkg-dev` and `binutils` along with the build prerequisites
+listed above. Build with the native toolchain on the Debian or Ubuntu release
+where the package will run:
+
+```sh
+make deb
+```
+
+Install the exact `.deb` printed by the build, for example:
+
+```sh
+sudo apt install ./target/debian/dotwall_0.1.0-1_amd64.deb
+```
+
+The package installs the same files as `make install` (both commands, the eBPF
+object under `/usr/lib/dotwall`, the systemd unit, logrotate configuration, and
+an initial `/etc/dotwall/config`), plus the example configuration under
+`/usr/share/dotwall`. The first install leaves the service disabled. Review
+`/etc/dotwall/config` and check the kernel requirements, then run
+`sudo systemctl enable --now dotwall`. The configuration is installed as a
+Debian conffile, so local edits and registrations are preserved on upgrade. An
+upgrade restarts a running service when allowed by the local service policy.
+
+To package an existing release build without rebuilding it, run
+`packaging/debian/build.sh --no-build`. To install a new build over an existing
+installation without changing the Cargo version, assign a higher package
+revision, for example `make deb DEB_VERSION=0.1.0-2`.
+
 ### Manual build and install
 
 Install the build prerequisites listed above, then:

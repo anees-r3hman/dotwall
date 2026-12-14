@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+if [ "$1" != configure ] || [ -n "${DPKG_ROOT:-}" ] || [ ! -d /run/systemd/system ]; then
+    exit 0
+fi
+
+systemctl daemon-reload
+# Starting dotwall for the first time requires review of the kernel and policy.
+[ -n "${2:-}" ] || exit 0
+
+unit=dotwall.service
+pending=/run/dotwall-package-restart
+if systemctl is-active --quiet "$unit"; then
+    # Keep an incomplete restart visible on dpkg retries, even if the service stopped.
+    touch "$pending"
+    if deb-systemd-invoke try-restart "$unit" && systemctl is-active --quiet "$unit"; then
+        rm -f "$pending"
+    fi
+fi
+
+if [ -e "$pending" ]; then
+    echo "dotwall: upgrade restart did not leave $unit active. Check its journal, start the service, then run dpkg --configure -a." >&2
+    exit 1
+fi

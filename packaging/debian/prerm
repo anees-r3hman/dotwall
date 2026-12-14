@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ]; then
+    if [ -d /run/systemd/system ]; then
+        deb-systemd-invoke stop dotwall.service
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --no-reload disable dotwall.service || true
+    fi
+fi
+
+exit 0

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ]; then
+    rm -f /run/dotwall-package-restart
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+fi
+
+exit 0
