@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -82,7 +82,7 @@ impl<M: Maps> State<M> {
             .lock()
             .unwrap()
             .resize(config.daemon.event_history);
-        *self.attribution.write().unwrap() = policy::registrations(&config.registrations)?;
+        *self.attribution.write().unwrap() = new.trust.clone();
         self.config = config;
         self.snapshot = new;
 
@@ -179,9 +179,7 @@ impl<M: Maps> State<M> {
         })?;
 
         let mut config = self.config.clone();
-        config
-            .registrations
-            .retain(|old| old.path != entry.path || old.uid != uid);
+        remove_registrations(&mut config.registrations, &entry.path, Some(uid));
         config.registrations.push(entry.clone());
         config.registrations.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -203,15 +201,8 @@ impl<M: Maps> State<M> {
 
         policy::path_bytes(&path)?;
 
-        // Permit revoking deleted executables, whose path can no longer be canonicalized.
-        let path = fs::canonicalize(&path).unwrap_or(path);
         let mut config = self.config.clone();
-        let before = config.registrations.len();
-
-        config
-            .registrations
-            .retain(|entry| entry.path != path || uid.is_some_and(|uid| entry.uid != uid));
-        if config.registrations.len() == before {
+        if !remove_registrations(&mut config.registrations, &path, uid) {
             bail!("path is not registered: {}", path.display());
         }
 
@@ -249,7 +240,8 @@ impl<M: Maps> State<M> {
     fn rescan(&mut self) -> Result<()> {
         let mut new = self.snapshot.clone();
         policy::refresh_paths(&mut new, &self.config)?;
-        new.entries.retain(registration_still_valid);
+        new.entries
+            .retain(|key, entry| registration_still_valid(key, entry, &new.trust));
         policy::apply(&mut self.maps, &new)?;
         self.snapshot = new;
 
@@ -268,12 +260,35 @@ impl<M: Maps> State<M> {
     }
 }
 
+fn remove_registrations(entries: &mut Vec<Registration>, path: &Path, uid: Option<u32>) -> bool {
+    let before = entries.len();
+    let matches_uid = |entry: &Registration| uid.is_none_or(|uid| entry.uid == uid);
+
+    // Match the saved path even when it no longer resolves. Also accept an
+    // equivalent path for registrations saved under a different spelling.
+    entries.retain(|entry| !matches_uid(entry) || entry.path != path);
+    if entries.len() == before
+        && let Ok(target) = fs::canonicalize(path)
+    {
+        entries.retain(|entry| {
+            !matches_uid(entry) || !fs::canonicalize(&entry.path).is_ok_and(|path| path == target)
+        });
+    }
+
+    entries.len() != before
+}
+
 fn registration_still_valid(
     key: &dotwall_common::TrustKey,
-    entry: &mut dotwall_common::TrustEntry,
+    entry: &dotwall_common::TrustEntry,
+    trust: &Registrations,
 ) -> bool {
-    let path = process::decode_path(&entry.path);
-    let valid = fs::metadata(&path).is_ok_and(|metadata| {
+    let target = process::decode_path(&entry.path);
+    let Some(registration) = trust.get(&(target, key.uid)) else {
+        return false;
+    };
+    let path = &registration.path;
+    let valid = fs::metadata(path).is_ok_and(|metadata| {
         policy::path_key(&metadata) == key.file && policy::version(&metadata) == entry.version
     });
     if !valid {
@@ -319,7 +334,7 @@ mod tests {
         policy::tests::FakeMaps,
         protocol::{self, Access, EntryType},
     };
-    use std::{os::unix::net::UnixListener as StdUnixListener, path::Path};
+    use std::os::unix::{fs::symlink, net::UnixListener as StdUnixListener};
     use tokio::net::UnixStream;
 
     fn state(dir: &Path) -> State<FakeMaps> {
@@ -438,6 +453,82 @@ mod tests {
         // Attribution and persisted registrations are not authorization grants.
         assert_eq!(state.config.registrations.len(), 1);
         assert_eq!(state.attribution.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registration_survives_profile_switch_and_old_target_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-package");
+        let new = dir.path().join("new-package");
+        fs::write(&old, b"\x7fELFold").unwrap();
+        fs::write(&new, b"\x7fELFnew").unwrap();
+
+        let profile = dir.path().join("current-system");
+        let old_profile = dir.path().join("generation-1");
+        let new_profile = dir.path().join("generation-2");
+        for (generation, package) in [(&old_profile, &old), (&new_profile, &new)] {
+            fs::create_dir_all(generation.join("sw/bin")).unwrap();
+            symlink(package, generation.join("sw/bin/tool")).unwrap();
+        }
+        symlink(&old_profile, &profile).unwrap();
+        let path = profile.join("sw/bin/tool");
+
+        let mut state = state(dir.path());
+        let register_binary = |path| Request::Register {
+            path,
+            uid: 1000,
+            access: Access::Read,
+            entry_type: None,
+            hash: None,
+        };
+        // Re-registering through the profile replaces a legacy direct entry.
+        state.handle(register_binary(old.clone()), 0).unwrap();
+        state.handle(register_binary(path.clone()), 0).unwrap();
+        let config = Config::load(&state.config_path).unwrap();
+        assert_eq!(config.registrations.len(), 1);
+        assert_eq!(config.registrations[0].path, path);
+        let old_entries = state.snapshot.entries.clone();
+        state.rescan().unwrap();
+        assert_eq!(state.snapshot.entries, old_entries);
+
+        let next = dir.path().join("next-profile");
+        symlink(&new_profile, &next).unwrap();
+        fs::rename(next, profile).unwrap();
+        state.rescan().unwrap();
+        assert!(state.snapshot.entries.is_empty());
+
+        fs::remove_file(old).unwrap();
+        state.handle(Request::Reload, 0).unwrap();
+        let target = fs::canonicalize(&new).unwrap();
+        let new_key = state.snapshot.entries.keys().next().unwrap();
+        assert_eq!(new_key.file, policy::path_key(&fs::metadata(&new).unwrap()));
+        assert!(!old_entries.contains_key(new_key));
+        assert_eq!(
+            state.attribution.read().unwrap()[&(target, 1000)].path,
+            path
+        );
+        assert!(matches!(
+            state.handle(Request::List, 1000).unwrap(),
+            Response::Registrations(entries) if entries.len() == 1 && entries[0].path == path
+        ));
+
+        fs::remove_file(new).unwrap();
+        state
+            .handle(
+                Request::Unregister {
+                    path,
+                    uid: Some(1000),
+                },
+                0,
+            )
+            .unwrap();
+        assert!(state.snapshot.entries.is_empty());
+        assert!(
+            Config::load(&state.config_path)
+                .unwrap()
+                .registrations
+                .is_empty()
+        );
     }
 
     #[tokio::test]

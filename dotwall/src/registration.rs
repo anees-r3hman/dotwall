@@ -49,9 +49,14 @@ fn read_entry_type(reader: &mut impl Read) -> Result<EntryType> {
     })
 }
 
-/// Header, optional hash, and before/after metadata all use the same open file.
-pub(crate) fn verified_metadata(entry: &Registration) -> Result<fs::Metadata> {
-    let mut file = open_regular(&entry.path)?;
+/// Resolve the configured path for this policy load. Verify the resolved file
+/// using one descriptor for the header, optional hash, and metadata.
+pub(crate) fn verified_target(entry: &Registration) -> Result<(PathBuf, fs::Metadata)> {
+    path_bytes(&entry.path)?;
+    let target = fs::canonicalize(&entry.path)
+        .with_context(|| format!("cannot resolve registration {}", entry.path.display()))?;
+    path_bytes(&target)?;
+    let mut file = open_regular(&target)?;
     let before = file.metadata()?;
 
     if read_entry_type(&mut file)? != entry.entry_type {
@@ -86,15 +91,11 @@ pub(crate) fn verified_metadata(entry: &Registration) -> Result<fs::Metadata> {
         );
     }
 
-    Ok(after)
+    Ok((target, after))
 }
 
 pub fn validate_registration(mut entry: Registration) -> Result<Registration> {
-    path_bytes(&entry.path)?;
-    entry.path = fs::canonicalize(&entry.path)
-        .with_context(|| format!("cannot resolve registration {}", entry.path.display()))?;
-    path_bytes(&entry.path)?;
-    verified_metadata(&entry)?;
+    verified_target(&entry)?;
 
     if let Some(hash) = &entry.hash {
         entry.hash = Some(format_hash(&hash_bytes(Some(hash))?));

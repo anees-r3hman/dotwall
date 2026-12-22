@@ -75,7 +75,7 @@ pub async fn run(
     let snapshot = policy::snapshot(&config, &daemon_path)?;
     let history = Arc::new(Mutex::new(History::new(config.daemon.event_history)));
     let audit = AuditSink::open(&config, &history)?;
-    let attribution = Arc::new(RwLock::new(policy::registrations(&config.registrations)?));
+    let attribution = Arc::new(RwLock::new(snapshot.trust.clone()));
 
     let socket = socket_override
         .as_ref()

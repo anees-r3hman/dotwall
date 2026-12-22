@@ -244,6 +244,14 @@ sudo dotwall-ctl register \
   must provide SHA256; hashed execution fails closed if it does not.
 - Register narrowly trusted executables, not general-purpose interpreters.
 
+On NixOS, register the stable system profile path, for example
+`/run/current-system/sw/bin/git`. Dotwall saves that path and trusts the inode
+it resolves to when the policy is loaded. After a system upgrade, run
+`sudo systemctl reload dotwall` to verify and trust the new target. A pinned
+`--hash` must still match. For registrations saved by older versions, replace
+the literal `/nix/store/...` path in the active YAML configuration with the
+system profile path, then reload (or start the service if it is stopped).
+
 Register the same executable for another UID:
 
 ```sh
@@ -271,7 +279,7 @@ sudo dotwall-ctl unregister --path /usr/bin/git
 
 `list`, `query`, and `log` show only the caller's own UID and processes for
 non-root users. `unregister` without `--uid` removes every UID registered for
-that canonical path.
+the saved path, even if it no longer resolves.
 
 #### Reload policy
 

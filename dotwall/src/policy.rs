@@ -12,9 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use dotwall_common::{FileVersion, PathAnchor, PathKey, PathRuleKey, TrustEntry, TrustKey};
 
-use crate::{
-    config::Config, identity::epoch, protocol::EntryType, registration::verified_metadata,
-};
+use crate::{config::Config, identity::epoch, protocol::EntryType, registration::verified_target};
 
 // Keep the existing public policy paths and signatures available to callers.
 pub use crate::{
@@ -31,6 +29,8 @@ const MAX_INTERPRETER_IDENTITIES: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
+    // Indexed by resolved executable path for process and audit lookups. The
+    // registration itself retains the configured path for reloads and rescans.
     pub trust: Registrations,
     pub entries: BTreeMap<TrustKey, TrustEntry>,
     pub paths: BTreeMap<FileId, u8>,
@@ -44,7 +44,6 @@ pub fn snapshot(config: &Config, daemon_path: &Path) -> Result<Snapshot> {
     path_bytes(daemon_path)?;
     let trust = registrations(&config.registrations)?;
     let mut result = Snapshot {
-        trust,
         log_access: config.daemon.log_access,
         ..Snapshot::default()
     };
@@ -53,7 +52,7 @@ pub fn snapshot(config: &Config, daemon_path: &Path) -> Result<Snapshot> {
     // Rescans refresh paths without constructing a new registration epoch.
     let epoch = epoch()?;
     collect_interpreters(&mut result, config)?;
-    collect_trust_entries(&mut result, config, epoch)?;
+    collect_trust_entries(&mut result, trust, epoch)?;
     refresh_paths(&mut result, config)?;
 
     Ok(result)
@@ -110,9 +109,13 @@ fn collect_interpreters(result: &mut Snapshot, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn collect_trust_entries(result: &mut Snapshot, config: &Config, epoch: u64) -> Result<()> {
-    for entry in &config.registrations {
-        let metadata = verified_metadata(entry)?;
+fn collect_trust_entries(
+    result: &mut Snapshot,
+    registrations: Registrations,
+    epoch: u64,
+) -> Result<()> {
+    for entry in registrations.into_values() {
+        let (target, metadata) = verified_target(&entry)?;
         let key = TrustKey {
             file: path_key(&metadata),
             uid: entry.uid,
@@ -129,7 +132,7 @@ fn collect_trust_entries(result: &mut Snapshot, config: &Config, epoch: u64) -> 
         let value = TrustEntry {
             uid: entry.uid,
             access: entry.access.bits(),
-            path: path_bytes(&entry.path)?,
+            path: path_bytes(&target)?,
             entry_type: match entry.entry_type {
                 EntryType::Binary => dotwall_common::TYPE_BINARY,
                 EntryType::Script => dotwall_common::TYPE_SCRIPT,
@@ -144,6 +147,13 @@ fn collect_trust_entries(result: &mut Snapshot, config: &Config, epoch: u64) -> 
             bail!(
                 "duplicate executable inode registration for UID {}",
                 entry.uid
+            );
+        }
+        let uid = entry.uid;
+        if let Some(previous) = result.trust.insert((target, uid), entry) {
+            bail!(
+                "duplicate resolved registration for {} uid {uid}",
+                previous.path.display()
             );
         }
     }

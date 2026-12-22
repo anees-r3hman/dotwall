@@ -79,8 +79,7 @@ enum Command {
 }
 
 fn absolute(path: PathBuf) -> Result<PathBuf> {
-    // Resolve against the client's cwd, never the daemon's cwd. Keep symlinks for
-    // daemon-side canonicalization and permit deleted paths for unregister/log.
+    // Resolve against the client's cwd, preserving symlinks and missing paths.
     Ok(std::env::current_dir()?.join(path))
 }
 
