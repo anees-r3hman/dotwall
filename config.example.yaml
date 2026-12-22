@@ -22,9 +22,12 @@ credential_paths:
   - /home/*/.npmrc
   - /home/*/.netrc
 
-config_paths:
-  - /home/*/.config
-  - /home/*/.local
+# Empty by default. Broad roots such as /home/*/.config or /home/*/.local
+# are not safe defaults: application data/caches under them routinely
+# exceed the 65536-inode alias table (preventing startup) and deny
+# legitimate writes. Opt in to specific application config directories,
+# keeping the total protected inodes well below the limit.
+config_paths: []
 
 interpreters:
   - /bin/bash

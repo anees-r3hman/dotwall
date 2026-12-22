@@ -30,8 +30,24 @@ in
 
     initialConfig = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
+      # Explicit rather than relying on the daemon's built-in defaults:
+      # older daemon defaults protected broad ~/.config and ~/.local
+      # trees, which can exceed the 65536-inode alias table on hosts
+      # with large caches/container stores and then fail to start.
       default = yamlFormat.generate "dotwall-config.yaml" {
         daemon.audit_log = "/var/log/dotwall/events.jsonl";
+        credential_paths = [
+          "/home/*/.ssh"
+          "/home/*/.gnupg"
+          "/home/*/.aws"
+          "/home/*/.azure"
+          "/home/*/.config/gcloud"
+          "/home/*/.docker/config.json"
+          "/home/*/.kube/config"
+          "/home/*/.npmrc"
+          "/home/*/.netrc"
+        ];
+        config_paths = [ ];
         interpreters = [
           "/bin/sh"
         ]

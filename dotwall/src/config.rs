@@ -44,7 +44,11 @@ impl Default for Config {
             ]
             .map(|path| format!("/home/*/{path}"))
             .into(),
-            config_paths: vec!["/home/*/.config".into(), "/home/*/.local".into()],
+            // Empty by default: broad trees such as /home/*/.config and
+            // /home/*/.local routinely exceed the MAX_INODES alias table
+            // (container stores, package caches) and deny legitimate
+            // writes from unregistered programs. Users opt in per path.
+            config_paths: Vec::new(),
             interpreters: [
                 "/bin/bash",
                 "/bin/sh",
@@ -270,6 +274,16 @@ mod tests {
         let config: Config = serde_yaml::from_str("{}").unwrap();
         config.validate().unwrap();
         assert_eq!(config.daemon.socket_path, PathBuf::from(DEFAULT_SOCKET));
+        // Defaults must stay startable on typical hosts: credential paths
+        // are narrow, config paths default to none (broad ~/.config and
+        // ~/.local trees can exceed the inode alias table).
+        assert!(
+            config
+                .credential_paths
+                .iter()
+                .any(|path| path == "/home/*/.ssh")
+        );
+        assert!(config.config_paths.is_empty());
         assert!(serde_yaml::from_str::<Config>("credential_path: []").is_err());
         assert!(
             serde_yaml::from_str::<Config>("default_policy:\n  read_credential: allow").is_err()

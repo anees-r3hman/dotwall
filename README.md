@@ -311,9 +311,7 @@ credential_paths:
   - /home/*/.gnupg
   - /home/*/.aws
 
-config_paths:
-  - /home/*/.config
-  - /home/*/.local
+config_paths: []
 
 interpreters:
   - /bin/bash
@@ -332,6 +330,13 @@ Important configuration rules:
 - `daemon.user` must be `root`.
 - `daemon.socket_path` and `daemon.audit_log` must be absolute paths.
 - Protected path patterns must be absolute filesystem globs.
+- Fields omitted from the YAML fall back to built-in defaults: the narrow
+  `credential_paths` list above, empty `config_paths`, and deny-by-default
+  policy. `config_paths` is empty by default on purpose: broad roots such
+  as `/home/*/.config` or `/home/*/.local` routinely exceed the
+  65,536-inode alias table (preventing startup) and deny legitimate
+  writes. Opt in to specific application config directories instead,
+  keeping total protected inodes well below the limit.
 - The configuration must be a mutable, root-owned regular file with mode `0600`
   (or at least not writable by group/other users). Its parent directories and
   resolved ancestors must be root-owned and not writable by other users.
